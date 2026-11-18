@@ -115,7 +115,7 @@ def test_simulate_tamper_error_conditions(sample_chain, single_frame_chain) -> N
 
 
 def test_tamper_types_constant_matches_contract() -> None:
-    assert set(TAMPER_TYPES) == {
+    expected_legacy = {
         "modify_frame_bytes",
         "modify_metadata",
         "delete_record",

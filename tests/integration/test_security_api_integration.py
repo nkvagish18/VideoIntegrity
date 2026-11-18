@@ -45,7 +45,12 @@ def test_fastapi_verify_tamper_and_reset_end_to_end(tmp_path: Path) -> None:
         assert ok_data["total_records"] == captured_count
         assert ok_data["violations"] == []
 
-        # 5. Simulate tamper over REST + confirm WebSocket tamper_alert & verification_result
+        # 5. Snapshot production records & original JPEG bytes BEFORE tamper simulation
+        prod_records_before = app.state.ctx.db.get_production_records()
+        prod_frame2_before = app.state.ctx.db.read_production_frame_bytes(2)
+        assert prod_frame2_before is not None
+
+        # Simulate tamper over REST + confirm WebSocket tamper_alert & verification_result
         with client.websocket_connect("/ws/live") as ws:
             # Drain initial hydration events
             assert ws.receive_json()["event"] == "stream_status"
@@ -63,6 +68,12 @@ def test_fastapi_verify_tamper_and_reset_end_to_end(tmp_path: Path) -> None:
             assert sim_data["verification"]["status"] == "COMPROMISED"
             assert sim_data["verification"]["is_valid"] is False
             assert sim_data["verification"]["first_compromised_frame_id"] == 2
+
+            # CRITICAL SECURITY INVARIANT: Production records & original stored frame bytes MUST NOT be overwritten
+            assert app.state.ctx.db.get_production_records() == prod_records_before
+            assert app.state.ctx.db.read_production_frame_bytes(2) == prod_frame2_before
+            # While the isolated simulation copy WAS modified
+            assert app.state.ctx.db.read_sim_frame_bytes(2) != prod_frame2_before
 
             ws_events = [ws.receive_json()["event"] for _ in range(3)]
             assert "tamper_alert" in ws_events

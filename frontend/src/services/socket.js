@@ -16,6 +16,7 @@ class SocketService {
     this.listeners = new Map();
     this.stateListeners = new Set();
     this.reconnectTimer = null;
+    this.disconnectTimer = null;
     this.pingTimer = null;
     this.shouldReconnect = true;
     this.reconnectAttempts = 0;
@@ -99,11 +100,26 @@ class SocketService {
     }
   }
 
-  connect() {
+  connect(forceNew = false) {
     this.shouldReconnect = true;
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+
+    // Reuse existing active/connecting socket (prevents React 18 StrictMode double-connect error)
+    if (
+      !forceNew &&
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) &&
+      this.ws.url === this.wsUrl
+    ) {
+      this.setState(this.ws.readyState === WebSocket.OPEN ? 'CONNECTED' : 'CONNECTING');
+      return;
     }
 
     this.cleanupReal();
@@ -190,30 +206,50 @@ class SocketService {
   cleanupReal() {
     this.stopHeartbeat();
     if (this.ws) {
-      this.ws.onopen = null;
-      this.ws.onmessage = null;
-      this.ws.onerror = null;
-      this.ws.onclose = null;
-      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
-        this.ws.close();
-      }
+      const sock = this.ws;
       this.ws = null;
+      sock.onmessage = null;
+      sock.onclose = null;
+      if (sock.readyState === WebSocket.OPEN) {
+        sock.onopen = null;
+        sock.onerror = null;
+        sock.close();
+      } else if (sock.readyState === WebSocket.CONNECTING) {
+        // Close cleanly once handshake completes to avoid browser 'closed before established' error
+        sock.onopen = () => sock.close();
+        sock.onerror = () => {};
+      }
     }
   }
 
-  disconnect() {
+  disconnect(immediate = false) {
     this.shouldReconnect = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.cleanupReal();
-    this.setState('DISCONNECTED');
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+    if (immediate) {
+      this.cleanupReal();
+      this.setState('DISCONNECTED');
+      return;
+    }
+    // Brief deferral absorbs React 18 StrictMode immediate unmount -> remount cycle cleanly
+    this.disconnectTimer = setTimeout(() => {
+      this.disconnectTimer = null;
+      if (!this.shouldReconnect) {
+        this.cleanupReal();
+        this.setState('DISCONNECTED');
+      }
+    }, 60);
   }
 
   reconnect() {
-    this.disconnect();
-    this.connect();
+    this.disconnect(true);
+    this.connect(true);
   }
 }
 

@@ -1,9 +1,7 @@
 /**
- * VideoIntegrity — Main Dashboard State Hook (Production Live Backend)
- * Location: frontend/src/hooks/useVideoIntegrity.js
- *
- * Centralizes real-time state synchronization, WebSocket event handling,
- * and REST API mutations matching docs/API_CONTRACT.md.
+ * FrameSeal — Forensic Workspace Global State Hook
+ * Connects live REST APIs + WebSocket events (frame_update, integrity_update,
+ * verification_result, tamper_alert, stream_status, checkpoint_signed, upload_progress).
  */
 
 import { useState, useEffect, useCallback } from 'react';
@@ -13,31 +11,45 @@ import { socketService } from '../services/socket';
 export function useVideoIntegrity() {
   const [wsState, setWsState] = useState(socketService.getConnectionState());
 
-  // Core Data States matching Contract Models
   const [streamState, setStreamState] = useState({
-    status: 'IDLE', // 'IDLE' | 'RUNNING' | 'ERROR'
+    status: 'IDLE',
     stream_id: null,
-    source: 'synthetic',
+    source: 'webcam',
     fps: 2.0,
     started_at: null,
     stopped_at: null,
     frames_captured: 0,
+    valid_records: 0,
+    compromised_records: 0,
     latest_frame_id: null,
     latest_chain_hash: null,
-    integrity_status: 'EMPTY', // 'INTACT' | 'COMPROMISED' | 'EMPTY'
+    integrity_status: 'EMPTY',
     tamper_active: false,
     active_tamper_count: 0,
+    checkpoints_count: 0,
+    checkpoint_interval: 15,
+    heartbeat_ok: true,
+    last_heartbeat_at: null,
+    incidents_count: 0,
+    public_key_fingerprint: null,
     connected_ws_clients: 0,
   });
 
   const [latestFrame, setLatestFrame] = useState(null);
   const [chainRecords, setChainRecords] = useState([]);
+  const [checkpoints, setCheckpoints] = useState([]);
+  const [publicKeyInfo, setPublicKeyInfo] = useState(null);
+  const [incidents, setIncidents] = useState([]);
+  const [uploadedVideos, setUploadedVideos] = useState([]);
+  const [trustedReferences, setTrustedReferences] = useState([]);
+  const [verificationHistory, setVerificationHistory] = useState([]);
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [verificationReport, setVerificationReport] = useState(null);
   const [tamperAlert, setTamperAlert] = useState(null);
   const [activityLogs, setActivityLogs] = useState([]);
+  const [performanceHistory, setPerformanceHistory] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
-  const [performanceHistory, setPerformanceHistory] = useState([]);
 
   const addLog = useCallback((type, message, details = null) => {
     const entry = {
@@ -61,6 +73,62 @@ export function useVideoIntegrity() {
     }
   }, []);
 
+  const refreshCheckpoints = useCallback(async () => {
+    try {
+      const data = await api.getCheckpoints();
+      if (data) {
+        setCheckpoints(data.checkpoints || []);
+        if (data.public_key) setPublicKeyInfo(data.public_key);
+      }
+    } catch (err) {
+      console.warn('Failed to refresh checkpoints:', err);
+    }
+  }, []);
+
+  const refreshIncidents = useCallback(async () => {
+    try {
+      const data = await api.listIncidents(100);
+      if (data && Array.isArray(data.incidents)) {
+        setIncidents(data.incidents);
+      }
+    } catch (err) {
+      console.warn('Failed to refresh incidents:', err);
+    }
+  }, []);
+
+  const refreshUploads = useCallback(async () => {
+    try {
+      const data = await api.listUploadedVideos();
+      if (data && Array.isArray(data.videos)) {
+        setUploadedVideos(data.videos);
+      }
+    } catch (err) {
+      console.warn('Failed to refresh uploaded videos:', err);
+    }
+  }, []);
+
+  const refreshReferences = useCallback(async () => {
+    try {
+      const data = await api.listTrustedReferences();
+      if (data && Array.isArray(data.references)) {
+        setTrustedReferences(data.references);
+      }
+    } catch (err) {
+      console.warn('Failed to refresh trusted references:', err);
+    }
+  }, []);
+
+  const refreshVerificationHistory = useCallback(async () => {
+    try {
+      const data = await api.listVerificationHistory(25);
+      if (data && Array.isArray(data.verifications)) {
+        setVerificationHistory(data.verifications);
+      }
+    } catch (err) {
+      console.warn('Failed to refresh verification history:', err);
+    }
+  }, []);
+
   const hydrateFromBackend = useCallback(async () => {
     try {
       const status = await api.getStreamStatus();
@@ -73,15 +141,29 @@ export function useVideoIntegrity() {
       } else {
         setLatestFrame(null);
       }
-      await refreshChain();
+      await Promise.all([
+        refreshChain(),
+        refreshCheckpoints(),
+        refreshIncidents(),
+        refreshUploads(),
+        refreshReferences(),
+        refreshVerificationHistory(),
+      ]);
     } catch (err) {
       console.warn('Backend hydration error:', err);
     }
-  }, [refreshChain]);
+  }, [
+    refreshChain,
+    refreshCheckpoints,
+    refreshIncidents,
+    refreshUploads,
+    refreshReferences,
+    refreshVerificationHistory,
+  ]);
 
   useEffect(() => {
     const unsubBaseUrl = api.apiConfig.onBaseUrlChange((newUrl) => {
-      addLog('STREAM_EVENT', `Backend API endpoint updated to ${newUrl}`);
+      addLog('STREAM_EVENT', `FrameSeal backend endpoint updated to ${newUrl}`);
       hydrateFromBackend();
     });
 
@@ -107,26 +189,23 @@ export function useVideoIntegrity() {
       }));
 
       setPerformanceHistory((prev) => [
-        ...prev.slice(-29),
+        ...prev.slice(-39),
         {
           frame_id: frameData.frame_id,
           byte_size: frameData.byte_size || 0,
           timestamp: frameData.timestamp ? frameData.timestamp.split('T')[1].slice(0, 8) : '',
+          intact: 1,
         },
       ]);
 
       addLog(
         'FRAME_CAPTURED',
-        `Frame #${frameData.frame_id} captured (${((frameData.byte_size || 0) / 1024).toFixed(1)} KB)`,
-        { frame_id: frameData.frame_id, byte_size: frameData.byte_size }
-      );
-      addLog('HASH_GENERATED', `SHA-256 Frame Hash computed: ${frameData.frame_hash.slice(0, 16)}...`, {
-        frame_hash: frameData.frame_hash,
-      });
-      addLog(
-        'CHAIN_EXTENDED',
-        `Block #${frameData.frame_id} linked with Chain Hash: ${frameData.chain_hash.slice(0, 16)}...`,
-        { chain_hash: frameData.chain_hash, previous_hash: frameData.previous_hash }
+        `Sealed Frame #${frameData.frame_id} [${frameData.source_type || 'stream'}] — SHA-256 ${frameData.frame_hash.slice(0, 12)}...`,
+        {
+          frame_id: frameData.frame_id,
+          dhash: frameData.dhash,
+          chain_hash: frameData.chain_hash,
+        }
       );
     });
 
@@ -135,11 +214,32 @@ export function useVideoIntegrity() {
         ...prev,
         integrity_status: integrityData.integrity_status,
         frames_captured: integrityData.total_records ?? prev.frames_captured,
+        valid_records: integrityData.valid_records ?? prev.valid_records,
+        compromised_records: integrityData.compromised_records ?? prev.compromised_records,
         tamper_active: integrityData.tamper_active,
         active_tamper_count: integrityData.active_tamper_count,
+        checkpoints_count: integrityData.checkpoints_count ?? prev.checkpoints_count,
+        incidents_count: integrityData.incidents_count ?? prev.incidents_count,
+        heartbeat_ok: integrityData.heartbeat_ok ?? prev.heartbeat_ok,
         latest_frame_id: integrityData.latest_frame_id ?? null,
         latest_chain_hash: integrityData.latest_chain_hash ?? null,
       }));
+    });
+
+    const unsubCheckpoint = socketService.subscribe('checkpoint_signed', (cp) => {
+      addLog(
+        'VERIFICATION',
+        `Ed25519 Checkpoint #${cp.checkpoint_number} signed (frames ${cp.start_frame_id}–${cp.end_frame_id})`,
+        cp
+      );
+      refreshCheckpoints();
+    });
+
+    const unsubUploadProg = socketService.subscribe('upload_progress', (prog) => {
+      setUploadProgress(prog);
+      if (prog.status === 'COMPLETED' || prog.status === 'ERROR' || prog.status === 'CANCELLED') {
+        hydrateFromBackend();
+      }
     });
 
     const unsubVerify = socketService.subscribe('verification_result', (report) => {
@@ -148,28 +248,23 @@ export function useVideoIntegrity() {
         ...prev,
         integrity_status: report.status,
       }));
-
+      refreshCheckpoints();
+      refreshIncidents();
       addLog(
         'VERIFICATION',
-        `Verification completed: status ${report.status} (${report.valid_records}/${report.total_records} valid in ${report.duration_ms}ms)`,
+        `Verification ${report.status}: ${report.valid_records}/${report.total_records} valid, ${report.checkpoints_verified || 0} checkpoint(s) verified in ${report.duration_ms}ms`,
         report
       );
     });
 
     const unsubTamper = socketService.subscribe('tamper_alert', (alert) => {
       setTamperAlert(alert);
-      addLog('TAMPER_DETECTED', `TAMPER ALERT [${alert.severity}]: ${alert.summary}`, alert);
+      refreshIncidents();
+      addLog('TAMPER_DETECTED', `INCIDENT ALERT [${alert.severity}]: ${alert.summary}`, alert);
     });
 
     const unsubStatus = socketService.subscribe('stream_status', (statusData) => {
-      setStreamState((prev) => ({
-        ...prev,
-        ...statusData,
-      }));
-      addLog(
-        'STREAM_EVENT',
-        `Stream status changed: ${statusData.status} (source: ${statusData.source || 'idle'})`
-      );
+      setStreamState((prev) => ({ ...prev, ...statusData }));
     });
 
     socketService.connect();
@@ -180,12 +275,14 @@ export function useVideoIntegrity() {
       unsubWsState();
       unsubFrame();
       unsubIntegrity();
+      unsubCheckpoint();
+      unsubUploadProg();
       unsubVerify();
       unsubTamper();
       unsubStatus();
       socketService.disconnect();
     };
-  }, [addLog, hydrateFromBackend]);
+  }, [addLog, hydrateFromBackend, refreshCheckpoints, refreshIncidents]);
 
   // --- Actions ---
 
@@ -200,13 +297,13 @@ export function useVideoIntegrity() {
         setPerformanceHistory([]);
         setVerificationReport(null);
         setTamperAlert(null);
+        setCheckpoints([]);
       }
       setStreamState((prev) => ({ ...prev, status: 'RUNNING', ...res }));
-      addLog('STREAM_EVENT', `Stream capture started (${res.source} @ ${res.fps} FPS)`);
+      addLog('STREAM_EVENT', `Started ${res.source} monitoring @ ${res.fps} FPS (${res.stream_id})`);
       return res;
     } catch (err) {
       setErrorMessage(err.message || 'Failed to start stream');
-      addLog('STREAM_EVENT', `Stream start error: ${err.message}`, err);
       throw err;
     } finally {
       setIsLoading(false);
@@ -219,11 +316,10 @@ export function useVideoIntegrity() {
     try {
       const res = await api.stopStream();
       setStreamState((prev) => ({ ...prev, status: 'IDLE', ...res }));
-      addLog('STREAM_EVENT', `Stream capture stopped (${res.frames_captured} frames captured total)`);
+      addLog('STREAM_EVENT', `Stopped stream (${res.frames_captured} total sealed frames)`);
       return res;
     } catch (err) {
       setErrorMessage(err.message || 'Failed to stop stream');
-      addLog('STREAM_EVENT', `Stream stop error: ${err.message}`, err);
       throw err;
     } finally {
       setIsLoading(false);
@@ -237,6 +333,7 @@ export function useVideoIntegrity() {
       const report = await api.verifyChain(bounds);
       setVerificationReport(report);
       setStreamState((prev) => ({ ...prev, integrity_status: report.status }));
+      await Promise.all([refreshCheckpoints(), refreshIncidents()]);
       return report;
     } catch (err) {
       setErrorMessage(err.message || 'Verification failed');
@@ -259,10 +356,10 @@ export function useVideoIntegrity() {
           tamper_active: true,
         }));
       }
-      await refreshChain();
+      await Promise.all([refreshChain(), refreshCheckpoints(), refreshIncidents()]);
       return res;
     } catch (err) {
-      setErrorMessage(err.message || 'Tamper simulation failed');
+      setErrorMessage(err.message || 'Attack simulation failed');
       throw err;
     } finally {
       setIsLoading(false);
@@ -275,27 +372,22 @@ export function useVideoIntegrity() {
     try {
       const res = await api.resetTamper({ clear_all: clearAll });
       setTamperAlert(null);
-      if (res.verification) {
-        setVerificationReport(res.verification);
-      } else {
-        setVerificationReport(null);
-      }
+      setVerificationReport(res.verification || null);
       if (clearAll) {
         setChainRecords([]);
         setLatestFrame(null);
         setPerformanceHistory([]);
+        setCheckpoints([]);
+        setIncidents([]);
+        setTrustedReferences([]);
+        setVerificationHistory([]);
       }
-      setStreamState((prev) => ({
-        ...prev,
-        integrity_status: res.integrity_status,
-        tamper_active: false,
-        active_tamper_count: 0,
-        frames_captured: res.restored_records ?? prev.frames_captured,
-      }));
       await hydrateFromBackend();
       addLog(
         'STREAM_EVENT',
-        clearAll ? 'Database completely reset and wiped' : 'Restored clean pre-tamper snapshot'
+        clearAll
+          ? 'Cleared all FrameSeal session records and checkpoints'
+          : 'Discarded isolated attack simulation; original vault verified intact'
       );
       return res;
     } catch (err) {
@@ -306,18 +398,22 @@ export function useVideoIntegrity() {
     }
   };
 
-  const dismissTamperAlert = () => {
-    setTamperAlert(null);
-  };
-
   return {
     wsState,
     streamState,
     latestFrame,
     chainRecords,
+    checkpoints,
+    publicKeyInfo,
+    incidents,
+    uploadedVideos,
+    trustedReferences,
+    verificationHistory,
+    uploadProgress,
+    setUploadProgress,
     verificationReport,
     tamperAlert,
-    dismissTamperAlert,
+    dismissTamperAlert: () => setTamperAlert(null),
     activityLogs,
     clearLogs: () => setActivityLogs([]),
     performanceHistory,
@@ -330,5 +426,11 @@ export function useVideoIntegrity() {
     simulateTamper,
     resetTamper,
     refreshChain,
+    refreshCheckpoints,
+    refreshIncidents,
+    refreshUploads,
+    refreshReferences,
+    refreshVerificationHistory,
+    hydrateFromBackend,
   };
 }

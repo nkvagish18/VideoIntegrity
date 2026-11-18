@@ -1,4 +1,4 @@
-"""Verification REST route: POST /api/verify (delegates to Laptop 3's verification.py)."""
+"""Verification REST route: POST /api/verify (SHA-256 + dHash + FS1-LINK + Ed25519 checkpoints)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Request
 
-from app.config import GENESIS_HASH
+from app.config import CHECKPOINT_INTERVAL, GENESIS_HASH
 from app.models.schemas import (
     AlertSeverity,
     APIError,
@@ -25,7 +25,6 @@ def build_tamper_alert_payload(
     tamper_type: Optional[str] = None,
     alert_counter: int = 1,
 ) -> dict[str, Any]:
-    """Construct a tamper_alert WebSocket payload matching API_CONTRACT.md Section 6.4."""
     violations = report.get("violations", [])
     affected_ids = sorted(
         {
@@ -66,6 +65,45 @@ def build_tamper_alert_payload(
     }
 
 
+def persist_incidents_from_report(
+    ctx: Any,
+    report: VerificationReport,
+    *,
+    attack_label: Optional[str] = None,
+) -> None:
+    """Persist structured forensic incident records for detected violations."""
+    if report.is_valid or not report.violations:
+        return
+    session_id = ctx.db.get_active_session_id()
+    sig_status = (
+        "VALID"
+        if report.signatures_valid and report.checkpoints_verified > 0
+        else ("INVALID" if not report.signatures_valid else "NO_CHECKPOINTS")
+    )
+    now_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    for idx, v in enumerate(report.violations[:10]):
+        inc_id = f"inc_{now_tag}_{ctx.next_alert_seq():03d}_{idx}"
+        ctx.db.record_incident(
+            incident_id=inc_id,
+            session_id=session_id,
+            frame_id=v.frame_id,
+            incident_type=v.violation_type,
+            severity=AlertSeverity.CRITICAL.value,
+            expected_hash=v.expected,
+            actual_hash=v.actual,
+            verification_result=report.status.value,
+            signature_status=sig_status,
+            description=v.message,
+            details={
+                "verification_id": report.verification_id,
+                "sequence_index": v.sequence_index,
+                "attack_scenario": attack_label,
+                "chain_consistent": report.chain_consistent,
+                "signatures_valid": report.signatures_valid,
+            },
+        )
+
+
 @router.post("/verify", response_model=VerificationReport)
 async def verify_chain_endpoint(
     request: Request,
@@ -88,6 +126,8 @@ async def verify_chain_endpoint(
 
     ctx = request.app.state.ctx
     records = ctx.db.get_all_records()
+    checkpoints = ctx.db.get_checkpoints()
+    pub_id = ctx.signer.get_public_identity()
 
     report_dict = security_integration.run_verification(
         records,
@@ -95,6 +135,12 @@ async def verify_chain_endpoint(
         start_frame_id=payload.start_frame_id,
         end_frame_id=payload.end_frame_id,
         genesis_hash=GENESIS_HASH,
+        checkpoints=checkpoints,
+        public_key_pem=pub_id["public_key_pem"],
+        public_key_fingerprint=pub_id["public_key_fingerprint"],
+        expected_session_id=ctx.db.get_active_session_id() if records else None,
+        stream_cut_detected=ctx.db.is_stream_cut_simulated(),
+        checkpoint_interval=CHECKPOINT_INTERVAL,
     )
     report = VerificationReport(**report_dict)
 
@@ -103,6 +149,7 @@ async def verify_chain_endpoint(
         valid_records=report.valid_records,
         compromised_records=report.compromised_records,
     )
+    persist_incidents_from_report(ctx, report)
 
     report_data = report.model_dump(mode="json")
     await ctx.ws.broadcast("verification_result", report_data)

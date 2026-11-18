@@ -1,11 +1,16 @@
-"""Cryptographic hash-chain and frame-byte verification engine (owned by Laptop 3).
+"""FrameSeal Cryptographic Verification Engine (SHA-256 + dHash + FS1-LINK + Ed25519).
 
-Strict adherence to docs/API_CONTRACT.md v1.0.0 and docs/DEVELOPMENT_GUIDE.md:
-- Reuses shared SHA-256 and canonical JSON functions from app.services.hashing.
-- Recomputes frame_hash from stored original encoded frame bytes.
-- Recomputes chain_hash from deterministic canonical JSON.
-- Detects modified frame bytes, modified metadata/hashes, missing frame bytes,
-  deleted records, reordered/duplicated records, and invalid genesis/predecessor links.
+Verifies:
+1. Stored original encoded frame bytes -> recomputed SHA-256 & perceptual dHash.
+2. Deterministic chain hash recomputation (FS1-LINK when dhash is present,
+   or legacy canonical JSON when verifying legacy records).
+3. Genesis link, previous_hash chain links, sequential continuity, deleted frames,
+   inserted fake frames, and swapped/reordered frames.
+4. Replay attack detection via session_id consistency and sequence rollback.
+5. Ed25519 signed checkpoints using ONLY the trusted producer public key —
+   detecting both invalid signatures AND Smart Chain Forgery (recomputed chain
+   whose head no longer matches the signed checkpoint).
+6. Stream interruption / heartbeat timeout detection (Cut Video Stream).
 """
 
 from __future__ import annotations
@@ -15,11 +20,15 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from app.security.signing import verify_checkpoint_signature_with_public_key
 from app.services.hashing import (
     GENESIS_HASH,
     canonical_json,
     compute_chain_hash,
+    compute_dhash,
     compute_frame_hash,
+    compute_fs1_chain_hash,
+    dhash_hamming_distance,
     utc_now_iso,
 )
 
@@ -65,6 +74,114 @@ def _make_violation(
     }
 
 
+def verify_checkpoints(
+    records: list[dict[str, Any]],
+    checkpoints: list[dict[str, Any]],
+    public_key_pem: Optional[str],
+    *,
+    checkpoint_interval: int = 15,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, bool]:
+    """Verify Ed25519 signatures and chain-head binding for all checkpoints.
+
+    Returns:
+        (checkpoint_results, checkpoint_violations, all_signatures_valid, all_heads_consistent)
+    """
+    verified_at = utc_now_iso()
+    record_by_fid: dict[int, dict[str, Any]] = {}
+    for rec in records:
+        fid = int(rec["frame_id"])
+        if fid not in record_by_fid:
+            record_by_fid[fid] = rec
+
+    cp_results: list[dict[str, Any]] = []
+    cp_violations: list[dict[str, Any]] = []
+    all_sigs_valid = True
+    all_heads_consistent = True
+
+    for cp in checkpoints:
+        cp_num = int(cp["checkpoint_number"])
+        end_fid = int(cp["end_frame_id"])
+        start_fid = int(cp["start_frame_id"])
+        signed_head = str(cp["chain_head"])
+
+        if public_key_pem:
+            sig_ok, sig_msg = verify_checkpoint_signature_with_public_key(cp, public_key_pem)
+        else:
+            sig_ok = False
+            sig_msg = "Trusted producer public key not provided to verifier."
+
+        if not sig_ok:
+            all_sigs_valid = False
+            cp_violations.append(
+                _make_violation(
+                    sequence_index=max(0, end_fid - 1),
+                    frame_id=end_fid,
+                    violation_type="CHECKPOINT_SIGNATURE_INVALID",
+                    message=f"Checkpoint #{cp_num} (frames {start_fid}-{end_fid}): {sig_msg}",
+                    expected="VALID_ED25519_SIGNATURE",
+                    actual="INVALID_SIGNATURE",
+                )
+            )
+
+        # Verify checkpoint interval & chain head binding (catches Smart Chain Forgery!)
+        target_rec = record_by_fid.get(end_fid)
+        interval_ok = (end_fid - start_fid + 1) == checkpoint_interval or start_fid == 1
+        if target_rec is None:
+            head_ok = False
+            head_msg = (
+                f"Checkpoint #{cp_num} references missing frame #{end_fid} "
+                "(frame deleted after checkpoint was signed)."
+            )
+            cp_violations.append(
+                _make_violation(
+                    sequence_index=max(0, end_fid - 1),
+                    frame_id=end_fid,
+                    violation_type="DELETED_RECORD",
+                    message=head_msg,
+                    expected=signed_head,
+                    actual="MISSING_FRAME",
+                )
+            )
+        elif str(target_rec.get("chain_hash")) != signed_head:
+            head_ok = False
+            head_msg = (
+                f"SMART CHAIN FORGERY DETECTED at Checkpoint #{cp_num} (frame #{end_fid}): "
+                "The Ed25519 signature is valid, proving the original chain head was signed "
+                "by the producer, but the current chain head no longer matches."
+            )
+            cp_violations.append(
+                _make_violation(
+                    sequence_index=int(target_rec.get("sequence_index", max(0, end_fid - 1))),
+                    frame_id=end_fid,
+                    violation_type="SMART_CHAIN_FORGERY",
+                    message=head_msg,
+                    expected=signed_head,
+                    actual=str(target_rec.get("chain_hash")),
+                )
+            )
+        elif not interval_ok:
+            head_ok = False
+            head_msg = f"Checkpoint #{cp_num} has unexpected frame span ({start_fid}-{end_fid})."
+        else:
+            head_ok = True
+            head_msg = f"Chain head at frame #{end_fid} matches Ed25519-signed checkpoint #{cp_num}."
+
+        if not head_ok:
+            all_heads_consistent = False
+
+        cp_results.append(
+            {
+                **cp,
+                "signature_valid": sig_ok,
+                "chain_consistent": head_ok,
+                "verified_at": verified_at,
+                "status_message": sig_msg if not sig_ok else head_msg,
+            }
+        )
+
+    return cp_results, cp_violations, all_sigs_valid, all_heads_consistent
+
+
 def verify_chain(
     records: list[dict[str, Any]],
     frame_bytes_loader: Callable[[int], Optional[bytes]],
@@ -72,24 +189,20 @@ def verify_chain(
     start_frame_id: Optional[int] = None,
     end_frame_id: Optional[int] = None,
     genesis_hash: str = GENESIS_HASH,
+    checkpoints: Optional[list[dict[str, Any]]] = None,
+    public_key_pem: Optional[str] = None,
+    public_key_fingerprint: Optional[str] = None,
+    expected_session_id: Optional[str] = None,
+    stream_cut_detected: bool = False,
+    checkpoint_interval: int = 15,
 ) -> dict[str, Any]:
-    """Verify stored frame bytes and hash-chain continuity.
-
-    Args:
-        records: Ordered list of ChainRecord dicts in stored sequence order.
-        frame_bytes_loader: Callback(frame_id) -> raw stored frame bytes or None.
-        start_frame_id: Optional inclusive lower frame_id bound.
-        end_frame_id: Optional inclusive upper frame_id bound.
-        genesis_hash: Fixed expected previous_hash for the genesis record.
-
-    Returns:
-        Dict strictly matching VerificationReport in docs/API_CONTRACT.md.
+    """Verify stored original frame bytes, FS1-LINK hash chain, session continuity,
+    Ed25519 signed checkpoints, and heartbeat status.
     """
     t0 = time.perf_counter()
     verification_id = _next_verification_id()
     verified_at = utc_now_iso()
 
-    # Build (original_position, record) pairs, applying optional inclusive frame_id filter
     indexed_records: list[tuple[int, dict[str, Any]]] = []
     for full_pos, rec in enumerate(records):
         fid = int(rec["frame_id"])
@@ -100,7 +213,7 @@ def verify_chain(
         indexed_records.append((full_pos, rec))
 
     total_records = len(indexed_records)
-    if total_records == 0:
+    if total_records == 0 and not stream_cut_detected:
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {
             "verification_id": verification_id,
@@ -113,19 +226,32 @@ def verify_chain(
             "first_compromised_frame_id": None,
             "genesis_hash": genesis_hash,
             "duration_ms": duration_ms,
+            "chain_consistent": True,
+            "signatures_valid": True,
+            "checkpoints_verified": 0,
+            "checkpoint_results": [],
+            "public_key_fingerprint": public_key_fingerprint,
+            "trust_note": (
+                "A valid Ed25519 signature establishes authenticity only relative to "
+                "the trusted producer public key."
+            ),
             "violations": [],
         }
 
-    # Track all frame IDs present in the full chain to distinguish deletions from reorderings
     all_present_frame_ids = {int(rec["frame_id"]) for rec in records}
     seen_frame_ids: set[int] = set()
+
+    # Determine dominant/baseline session_id if not explicitly supplied
+    baseline_session = expected_session_id
+    if baseline_session is None and records:
+        baseline_session = str(records[0].get("session_id", "default"))
 
     violations: list[dict[str, Any]] = []
     compromised_positions: set[int] = set()
     first_compromised_frame_id: Optional[int] = None
 
     def record_violation(
-        pos_in_scope: int,
+        pos_in_scope: Optional[int],
         *,
         sequence_index: int,
         frame_id: int,
@@ -145,8 +271,9 @@ def verify_chain(
                 actual=actual,
             )
         )
-        compromised_positions.add(pos_in_scope)
-        if first_compromised_frame_id is None:
+        if pos_in_scope is not None:
+            compromised_positions.add(pos_in_scope)
+        if first_compromised_frame_id is None and frame_id >= 1:
             first_compromised_frame_id = frame_id
 
     for scope_idx, (full_pos, rec) in enumerate(indexed_records):
@@ -154,12 +281,42 @@ def verify_chain(
         frame_id = int(rec["frame_id"])
         timestamp = rec.get("timestamp")
         stored_frame_hash = rec.get("frame_hash")
+        stored_dhash = rec.get("dhash")
         stored_previous_hash = rec.get("previous_hash")
         stored_chain_hash = rec.get("chain_hash")
+        rec_session_id = str(rec.get("session_id", baseline_session or "default"))
+        rec_source_type = str(rec.get("source_type", "webcam"))
 
-        # ------------------------------------------------------------------
-        # 1. Load stored original encoded frame bytes & recompute frame_hash
-        # ------------------------------------------------------------------
+        # 0. Inserted synthetic/untrusted fake frame marker or replay session mismatch
+        if rec_source_type == "injected_fake":
+            record_violation(
+                scope_idx,
+                sequence_index=seq_idx,
+                frame_id=frame_id,
+                violation_type="INSERTED_FAKE_FRAME",
+                message=(
+                    f"Unauthorized fake frame detected at sequence index {seq_idx} "
+                    f"(frame #{frame_id}) breaking trusted stream continuity."
+                ),
+                expected="TRUSTED_PRODUCER_FRAME",
+                actual="UNTRUSTED_INSERTED_FRAME",
+            )
+
+        if baseline_session and rec_session_id != baseline_session:
+            record_violation(
+                scope_idx,
+                sequence_index=seq_idx,
+                frame_id=frame_id,
+                violation_type="REPLAY_ATTACK_DETECTED",
+                message=(
+                    f"Replay attack detected on frame #{frame_id}: session_id "
+                    f"'{rec_session_id}' does not match active session '{baseline_session}'."
+                ),
+                expected=baseline_session,
+                actual=rec_session_id,
+            )
+
+        # 1. Load stored original encoded frame bytes & recompute SHA-256 + dHash
         raw_bytes = frame_bytes_loader(frame_id)
         if raw_bytes is None or len(raw_bytes) == 0:
             record_violation(
@@ -174,6 +331,12 @@ def verify_chain(
         else:
             recomputed_frame_hash = compute_frame_hash(raw_bytes)
             if recomputed_frame_hash != stored_frame_hash:
+                dhash_note = ""
+                if stored_dhash is not None:
+                    actual_dhash = compute_dhash(raw_bytes)
+                    dist = dhash_hamming_distance(stored_dhash, actual_dhash)
+                    if dist is not None and dist > 0:
+                        dhash_note = f" (perceptual dHash drift: {dist}/64 bits)"
                 record_violation(
                     scope_idx,
                     sequence_index=seq_idx,
@@ -181,22 +344,29 @@ def verify_chain(
                     violation_type="FRAME_HASH_MISMATCH",
                     message=(
                         f"Recomputed frame_hash does not match stored frame_hash "
-                        f"for frame {frame_id}."
+                        f"for frame {frame_id}{dhash_note}."
                     ),
                     expected=str(stored_frame_hash) if stored_frame_hash is not None else None,
                     actual=recomputed_frame_hash,
                 )
 
-        # ------------------------------------------------------------------
-        # 2. Recompute chain_hash using canonical JSON serialization
-        # ------------------------------------------------------------------
+        # 2. Recompute chain_hash (FS1-LINK when dhash is present, else legacy canonical JSON)
         try:
-            recomputed_chain_hash = compute_chain_hash(
-                frame_id=frame_id,
-                timestamp=timestamp,
-                frame_hash=stored_frame_hash,
-                previous_hash=stored_previous_hash,
-            )
+            if stored_dhash is not None and rec.get("chain_protocol", "FS1-LINK") == "FS1-LINK":
+                recomputed_chain_hash = compute_fs1_chain_hash(
+                    prev_chain_hash=stored_previous_hash,
+                    frame_hash=stored_frame_hash,
+                    dhash=stored_dhash,
+                    seq=frame_id,
+                    timestamp=timestamp,
+                )
+            else:
+                recomputed_chain_hash = compute_chain_hash(
+                    frame_id=frame_id,
+                    timestamp=timestamp,
+                    frame_hash=stored_frame_hash,
+                    previous_hash=stored_previous_hash,
+                )
             if recomputed_chain_hash != stored_chain_hash:
                 record_violation(
                     scope_idx,
@@ -217,18 +387,15 @@ def verify_chain(
                 frame_id=frame_id,
                 violation_type="CHAIN_HASH_MISMATCH",
                 message=(
-                    f"Malformed metadata prevented canonical chain_hash computation "
+                    f"Malformed metadata prevented chain_hash computation "
                     f"for frame {frame_id}: {exc}"
                 ),
-                expected="VALID_CANONICAL_CHAIN_HASH",
+                expected="VALID_CHAIN_HASH",
                 actual=str(stored_chain_hash) if stored_chain_hash is not None else None,
             )
 
-        # ------------------------------------------------------------------
-        # 3. Structural sequence, genesis link, and previous_hash link checks
-        # ------------------------------------------------------------------
+        # 3. Genesis, sequence continuity, deletion, reordering, and previous_hash links
         if full_pos == 0:
-            # First record in the stored chain must link to GENESIS_HASH and start at frame_id == 1
             if stored_previous_hash != genesis_hash:
                 record_violation(
                     scope_idx,
@@ -277,7 +444,6 @@ def verify_chain(
             prev_frame_id = int(prev_rec["frame_id"])
             prev_chain_hash = prev_rec.get("chain_hash")
 
-            # Duplicate or decreasing frame_id -> REORDERED_RECORD
             if frame_id in seen_frame_ids:
                 record_violation(
                     scope_idx,
@@ -335,7 +501,6 @@ def verify_chain(
                         actual=str(frame_id),
                     )
 
-            # Previous chain hash linkage check -> BROKEN_PREVIOUS_LINK
             if stored_previous_hash != prev_chain_hash:
                 record_violation(
                     scope_idx,
@@ -352,9 +517,68 @@ def verify_chain(
 
         seen_frame_ids.add(frame_id)
 
+    # 4. Ed25519 Signed Checkpoint Verification (catches invalid signatures & Smart Chain Forgery)
+    cp_results: list[dict[str, Any]] = []
+    all_sigs_valid = True
+    all_heads_consistent = True
+    if checkpoints:
+        cp_results, cp_violations, all_sigs_valid, all_heads_consistent = verify_checkpoints(
+            records,
+            checkpoints,
+            public_key_pem,
+            checkpoint_interval=checkpoint_interval,
+        )
+        pos_by_fid = {int(rec["frame_id"]): idx for idx, (_fp, rec) in enumerate(indexed_records)}
+        for cv in cp_violations:
+            record_violation(
+                pos_by_fid.get(int(cv["frame_id"])),
+                sequence_index=int(cv["sequence_index"]),
+                frame_id=int(cv["frame_id"]),
+                violation_type=str(cv["violation_type"]),
+                message=str(cv["message"]),
+                expected=cv.get("expected"),
+                actual=cv.get("actual"),
+            )
+
+    # 5. Stream Cut / Heartbeat Timeout Detection
+    if stream_cut_detected:
+        last_fid = int(records[-1]["frame_id"]) if records else 1
+        last_seq = max(0, len(records) - 1)
+        record_violation(
+            len(indexed_records) - 1 if indexed_records else None,
+            sequence_index=last_seq,
+            frame_id=last_fid,
+            violation_type="STREAM_CUT_DETECTED",
+            message=(
+                f"Video stream interruption detected after frame #{last_fid}: "
+                "producer heartbeat timed out without a signed stop signal."
+            ),
+            expected="ACTIVE_HEARTBEAT",
+            actual="HEARTBEAT_TIMEOUT_STREAM_CUT",
+        )
+
     compromised_records = len(compromised_positions)
-    valid_records = total_records - compromised_records
+    valid_records = max(0, total_records - compromised_records)
     is_valid = len(violations) == 0
+    chain_consistent = (
+        all(
+            v["violation_type"]
+            not in (
+                "FRAME_HASH_MISMATCH",
+                "CHAIN_HASH_MISMATCH",
+                "INVALID_GENESIS_LINK",
+                "BROKEN_PREVIOUS_LINK",
+                "DELETED_RECORD",
+                "REORDERED_RECORD",
+                "INSERTED_FAKE_FRAME",
+                "REPLAY_ATTACK_DETECTED",
+                "SMART_CHAIN_FORGERY",
+                "STREAM_CUT_DETECTED",
+            )
+            for v in violations
+        )
+        and all_heads_consistent
+    )
     status = "INTACT" if is_valid else "COMPROMISED"
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
@@ -369,6 +593,15 @@ def verify_chain(
         "first_compromised_frame_id": first_compromised_frame_id,
         "genesis_hash": genesis_hash,
         "duration_ms": duration_ms,
+        "chain_consistent": chain_consistent,
+        "signatures_valid": all_sigs_valid,
+        "checkpoints_verified": len(cp_results),
+        "checkpoint_results": cp_results,
+        "public_key_fingerprint": public_key_fingerprint,
+        "trust_note": (
+            "A valid Ed25519 signature establishes authenticity only relative to "
+            "the trusted producer public key."
+        ),
         "violations": violations,
     }
 
@@ -378,6 +611,9 @@ __all__ = [
     "VIOLATION_TYPES",
     "canonical_json",
     "compute_chain_hash",
+    "compute_dhash",
     "compute_frame_hash",
+    "compute_fs1_chain_hash",
     "verify_chain",
+    "verify_checkpoints",
 ]

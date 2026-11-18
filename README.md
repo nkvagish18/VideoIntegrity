@@ -1,138 +1,60 @@
-# VideoIntegrity — Real-Time Video Integrity Monitoring System
+# FRAMESEAL — Real-Time Video Integrity & Tamper Detection System
 
-**VideoIntegrity** is a real-time video frame authentication and tamper-detection system built using **deterministic SHA-256 cryptographic hash chaining**. Every captured video frame is encoded, persisted as raw bytes, hashed with SHA-256, and cryptographically chained to the previous frame's chain hash—enabling instant detection of modified frame content, altered metadata, deleted records, reordered records, and broken chain links.
+> **Every Frame Sealed. Every Edit Caught.**
+> **Team MINUSZERO**
 
-> **Architecture Principle:** Zero blockchain, zero machine learning. Fast, deterministic, auditable SHA-256 cryptography designed for real-time monitoring.
-
----
-
-## Documentation (Start Here)
-
-- **[`docs/API_CONTRACT.md`](./docs/API_CONTRACT.md)** — **Single Source of Truth**: frozen REST endpoints, request/response schemas, WebSocket events, SHA-256 cryptographic specification, golden test vectors, and verification rules.
-- **[`docs/DEVELOPMENT_GUIDE.md`](./docs/DEVELOPMENT_GUIDE.md)** — 3-laptop Git workflow, strict file ownership, Python integration interface between Backend & Security modules, LAN networking, and 8-hour hackathon milestones.
+**FrameSeal** is a real-time video integrity and forensic tamper-detection platform built on **deterministic SHA-256 frame fingerprinting**, **64-bit perceptual difference hashing (`dHash`)**, **FS1-LINK cryptographic hash chaining**, and **Ed25519 digitally signed checkpoints** (every 15 frames).
 
 ---
 
-## How It Works
+## Core Architecture
 
 ```text
-[ Video Source (Synthetic / Webcam / File) ]
-                     │
-                     ▼
-        Encode Frame -> Raw JPEG Bytes
-                     │
-                     ├──▶ Persist raw encoded bytes verbatim
-                     │
-                     ▼
-     frame_hash = SHA256(encoded_frame_bytes)
-                     │
-                     ▼
-     chain_hash = SHA256(canonical_json({
-         "frame_id": frame_id,
-         "timestamp": timestamp,
-         "frame_hash": frame_hash,
-         "previous_hash": previous_hash   # GENESIS_HASH ("0"*64) for frame 1
-     }))
-                     │
-                     ├──▶ Store chain record (SQLite)
-                     └──▶ Broadcast live over ws://HOST:8000/ws/live
-```
+PRODUCER (Trusted Camera / Upload Side)
+  Webcam / Uploaded Video (MP4, MOV, AVI)
+      │
+      ▼  OpenCV JPEG Encoding -> Immutable Original Vault (SQLite)
+      ▼  frame_hash = SHA256(encoded_jpeg_bytes)
+      ▼  dhash      = 64-bit Perceptual Difference Hash
+      ▼  chain_hash = SHA256("FS1-LINK|" + prev_chain_hash + "|" + frame_hash + "|" + dhash + "|" + seq + "|" + timestamp)
+      ▼  Every 15 frames: Ed25519 Signed Checkpoint (Private Key strictly producer-side)
 
-### Verification Guarantee
+CHANNEL (Untrusted Network / Isolated Attack Simulation Overlay)
+  7 Controlled Attack Scenarios on isolated sim_* tables (original vault never overwritten):
+  1. Erase an Object        2. Delete Frames          3. Insert a Fake Frame
+  4. Swap Frames            5. Replay Old Footage     6. Smart Chain Forgery
+  7. Cut the Video Stream
 
-When verification runs (`POST /api/verify` or automatically after tamper simulation):
-1. Reloads the **stored original encoded frame bytes** for every record and recomputes `SHA256(frame_bytes)`.
-2. Recomputes `chain_hash` from deterministic **canonical JSON** (`sort_keys=True`, compact separators `,` and `:`, UTF-8).
-3. Compares recomputed hashes against stored hashes and validates sequential continuity from the fixed genesis hash.
-4. Detects:
-   - **Modified frame content** (`FRAME_HASH_MISMATCH`, `MISSING_FRAME_BYTES`)
-   - **Modified metadata / hashes** (`CHAIN_HASH_MISMATCH`)
-   - **Deleted records** (`DELETED_RECORD`)
-   - **Reordered / duplicated records** (`REORDERED_RECORD`)
-   - **Invalid genesis or predecessor links** (`INVALID_GENESIS_LINK`, `BROKEN_PREVIOUS_LINK`)
-
----
-
-## Tech Stack
-
-| Layer | Technology | Owner |
-| --- | --- | --- |
-| **Backend & Streaming** | Python 3.10+, FastAPI, Uvicorn, OpenCV (`opencv-python-headless`), SQLite (`sqlite3`) | Laptop 1 (`backend` branch) |
-| **Frontend Dashboard** | React, Vite, WebSocket API, Fetch API | Laptop 2 (`frontend` branch) |
-| **Security & Verification** | Python `hashlib` (SHA-256), `json` (canonical JSON), `pytest`, `httpx` | Laptop 3 (`security` branch) |
-
----
-
-## Project Structure
-
-```text
-VideoIntegrity/
-├── .gitignore
-├── README.md
-├── docs/
-│   ├── API_CONTRACT.md            # Frozen REST, WebSocket & SHA-256 contract
-│   └── DEVELOPMENT_GUIDE.md       # Team workflow, ownership & integration contract
-├── backend/
-│   ├── app/
-│   │   ├── api/                   # [Laptop 1] REST routes & /ws/live WebSocket endpoint
-│   │   ├── core/                  # [Laptop 1] Config, crypto helpers, Pydantic schemas
-│   │   ├── services/              # [Laptop 1] Stream capture, SQLite/frame storage, WS manager
-│   │   └── security/              # [Laptop 3] verification.py & tamper.py
-│   └── data/                      # Runtime frames, SQLite DB & tamper snapshots (gitignored)
-├── frontend/                      # [Laptop 2] React + Vite real-time dashboard
-│   ├── public/
-│   └── src/
-│       ├── components/
-│       ├── hooks/
-│       ├── services/
-│       └── styles/
-└── tests/                         # [Laptop 3] Automated unit & integration tests
-    ├── unit/
-    └── integration/
+VERIFIER (Viewer Side — Public Key Only)
+  Ed25519 Public-Key Signature Verification + SHA-256 Recomputation + FS1-LINK Continuity
+  + Session/Sequence Validation + Heartbeat Monitoring + Incident Forensics
 ```
 
 ---
 
-## API Overview
+## Key Features
 
-### REST Endpoints (`http://HOST:8000`)
-
-| Method | Endpoint | Purpose |
-| --- | --- | --- |
-| `POST` | `/api/stream/start` | Start capturing, hashing, and chaining video frames |
-| `POST` | `/api/stream/stop` | Stop active video capture cleanly |
-| `GET` | `/api/stream/status` | Get current stream state, head hash, and integrity status |
-| `GET` | `/api/frames` | List paginated frame records (optional Base64 image payload) |
-| `GET` | `/api/chain` | Retrieve ordered hash chain records from genesis |
-| `POST` | `/api/verify` | Recompute all frame & chain hashes and return `VerificationReport` |
-| `POST` | `/api/tamper/simulate` | Simulate one of 5 attack modes (`modify_frame_bytes`, `modify_metadata`, `delete_record`, `reorder_records`, `break_link`) |
-| `POST` | `/api/tamper/reset` | Restore clean pre-tamper snapshot (or wipe session with `clear_all: true`) |
-
-### WebSocket (`ws://HOST:8000/ws/live`)
-
-Server broadcasts JSON envelopes `{ "event", "timestamp", "data" }` for:
-- `frame_update`
-- `integrity_update`
-- `verification_result`
-- `tamper_alert`
-- `stream_status`
-
-See [`docs/API_CONTRACT.md`](./docs/API_CONTRACT.md) for exact request/response schemas and examples.
+- **Cinematic FrameSeal Landing Page:** Animated 3D cryptographic shield, 6-stage pipeline visualization, architecture breakdown, live backend telemetry preview, 7 attack scenarios, real-world applications, and clearly labelled future scope.
+- **Forensic Operations Workspace (9 Views + Light/Dark/System Theme):**
+  1. **Overview** — Live backend metrics, integrity timeline, latest sealed frame & incident.
+  2. **Live Monitor** — Full-screen-capable webcam/stream preview, FPS controls, live FS1-LINK & heartbeat telemetry.
+  3. **Video Analysis** — Streaming MP4/MOV/AVI upload, HTML5 preview/seek, cancellable OpenCV frame extraction, and honest 4-category **Video Authenticity Assessment** (never claims AI deepfake detection).
+  4. **Frame Explorer** — Searchable frame gallery, zoom, original frame download, **Original vs Received** side-by-side SHA-256/dHash forensic diff, and **non-destructive rectangular cropping** (saved as clearly labelled derived copies).
+  5. **Hash Chain** — Interactive connected FS1-LINK cryptographic block visualizer.
+  6. **Signed Checkpoints** — Persistent producer Ed25519 public key viewer & 15-frame checkpoint verifier.
+  7. **Incident Forensics** — Interactive 7-scenario isolated attack lab + persisted incident timeline.
+  8. **Verification Reports** — Full verification runner + exportable JSON forensic report.
+  9. **Settings** — Backend URL/health probe, theme selector, and session vault controls.
 
 ---
 
-## Setup & Running Instructions
+## Setup & Running Commands
 
-> **Prerequisites:** Python `3.10+`, Node.js `18+` (with `npm`), and Git.
+### Prerequisites
+- Python `3.10+`
+- Node.js `18+` & `npm`
 
-### 1. Clone the Repository
-
-```bash
-git clone <YOUR_GITHUB_REPO_URL>
-cd VideoIntegrity
-```
-
-### 2. Run the Backend (Laptop 1 / Demo Machine)
+### 1. Run Backend (FastAPI + Uvicorn)
 
 **Windows (PowerShell):**
 ```powershell
@@ -142,54 +64,30 @@ python -m venv .venv
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
+- REST API: `http://localhost:8000`
+- Swagger UI: `http://localhost:8000/docs`
+- WebSocket: `ws://localhost:8000/ws/live`
 
-**macOS / Linux:**
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-```
+### 2. Run Frontend (React + Vite)
 
-- API base URL: `http://localhost:8000`
-- Interactive Swagger docs: `http://localhost:8000/docs`
-- WebSocket stream: `ws://localhost:8000/ws/live`
-
-### 3. Run the Frontend (Laptop 2 / Demo Machine)
-
-```bash
+```powershell
 cd frontend
 npm install
 npm run dev
 ```
+- Application URL: `http://localhost:5173`
 
-- Dashboard URL: `http://localhost:5173`
-- To connect Laptop 2 to Laptop 1 over hackathon Wi-Fi / LAN, create `frontend/.env.local`:
-  ```env
-  VITE_API_BASE_URL=http://<LAPTOP1_IP>:8000
-  VITE_WS_URL=ws://<LAPTOP1_IP>:8000/ws/live
-  ```
+### 3. Run Automated Tests (Pytest)
 
-### 4. Run Security & Integration Tests (Laptop 3)
-
-From the repository root (with the backend virtual environment active):
-
+From repository root:
 ```powershell
-# Unit tests (run independently without starting the backend server)
-pytest tests/unit -v
-
-# Integration tests (against FastAPI app / live server)
-pytest tests/integration -v
-
-# Full test suite
-pytest -v
+.\backend\.venv\Scripts\pytest.exe tests -v
 ```
 
 ---
 
-## Team Ownership Summary
-
-- **Laptop 1 (`backend`):** Backend FastAPI server, OpenCV capture, SQLite + raw frame storage, WebSocket fan-out, and final branch integration.
-- **Laptop 2 (`frontend`):** React + Vite real-time monitoring UI, live video feed, chain explorer, tamper simulation triggers, and alert log.
-- **Laptop 3 (`security`):** `backend/app/security/verification.py`, `backend/app/security/tamper.py`, and all automated tests under `tests/`.
+## Future Scope (Roadmap — Not Yet Implemented)
+- Hardware Security Module (HSM) key storage integration
+- External RFC-3161 / transparency-log timestamp anchoring
+- Multi-camera synchronized verification
+- Scalable cloud deployment

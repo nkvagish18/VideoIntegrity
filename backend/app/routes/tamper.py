@@ -1,10 +1,15 @@
-"""Tamper simulation & reset routes: /api/tamper/simulate, /api/tamper/reset."""
+"""Tamper simulation & reset routes supporting all 7 FrameSeal Attack Scenarios + legacy aliases.
+
+All tamper simulations execute strictly against isolated simulation tables
+(`sim_chain_records`, `sim_frame_blobs`, `sim_signed_checkpoints`).
+Original production frame bytes and chain records are NEVER overwritten.
+"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Request
 
-from app.config import GENESIS_HASH
+from app.config import CHECKPOINT_INTERVAL, GENESIS_HASH
 from app.models.schemas import (
     APIError,
     IntegrityStatus,
@@ -15,7 +20,7 @@ from app.models.schemas import (
     TamperType,
     VerificationReport,
 )
-from app.routes.verify import build_tamper_alert_payload
+from app.routes.verify import build_tamper_alert_payload, persist_incidents_from_report
 from app.services import security_integration
 from app.services.hashing import utc_now_iso
 
@@ -38,40 +43,41 @@ async def simulate_tamper_endpoint(
         ) from exc
 
     ctx = request.app.state.ctx
-    records = ctx.db.get_all_records()
+    active_records = ctx.db.get_all_records()
 
-    if len(records) == 0:
+    if len(active_records) == 0:
         raise APIError(
             status_code=409,
             code="INSUFFICIENT_FRAMES",
-            message="Cannot simulate tamper on an empty chain. Start the stream first.",
+            message="Cannot simulate tamper on an empty chain. Start monitoring or extract video frames first.",
         )
-    if tamper_type == TamperType.REORDER_RECORDS and len(records) < 2:
+    if tamper_type in (TamperType.REORDER_RECORDS, TamperType.SWAP_FRAMES) and len(active_records) < 2:
         raise APIError(
             status_code=409,
             code="INSUFFICIENT_FRAMES",
-            message="reorder_records requires at least 2 stored frames.",
-            details={"total_records": len(records)},
+            message="Swapping frames requires at least 2 stored frames.",
+            details={"total_records": len(active_records)},
         )
 
-    # Confirm Laptop 3's modules are available before mutating DB or saving snapshot
-    if not security_integration.is_tamper_available():
-        security_integration.run_tamper_simulation(
-            records,
-            ctx.db.read_frame_bytes,
-            ctx.db.write_frame_bytes,
-            tamper_type=tamper_type.value,
+    if tamper_type == TamperType.SMART_CHAIN_FORGERY and len(ctx.db.get_checkpoints()) == 0:
+        raise APIError(
+            status_code=409,
+            code="INSUFFICIENT_FRAMES",
+            message=(
+                f"Smart Chain Forgery demonstration requires at least 1 Ed25519 signed checkpoint "
+                f"(capture or extract at least {CHECKPOINT_INTERVAL} frames)."
+            ),
+            details={"required_frames": CHECKPOINT_INTERVAL, "total_records": len(active_records)},
         )
-    if not security_integration.is_verification_available():
-        security_integration.run_verification(records, ctx.db.read_frame_bytes)
 
-    snapshot_available = ctx.db.save_snapshot_if_missing()
+    snapshot_available = ctx.db.ensure_simulation_copy()
+    sim_records = ctx.db.get_simulation_records()
 
     try:
         mutated_records, tamper_meta = security_integration.run_tamper_simulation(
-            records,
-            ctx.db.read_frame_bytes,
-            ctx.db.write_frame_bytes,
+            sim_records,
+            ctx.db.read_sim_frame_bytes,
+            ctx.db.write_sim_frame_bytes,
             tamper_type=tamper_type.value,
             target_frame_id=payload.target_frame_id,
             swap_with_frame_id=payload.swap_with_frame_id,
@@ -94,14 +100,24 @@ async def simulate_tamper_endpoint(
             message=str(exc),
         ) from exc
 
-    ctx.db.replace_records(mutated_records)
-    ctx.db.record_tamper_applied()
+    ctx.db.replace_sim_records(
+        mutated_records, stream_cut=bool(tamper_meta.get("stream_cut", False))
+    )
 
-    latest_records = ctx.db.get_all_records()
+    latest_sim_records = ctx.db.get_all_records()
+    checkpoints = ctx.db.get_checkpoints()
+    pub_id = ctx.signer.get_public_identity()
+
     report_dict = security_integration.run_verification(
-        latest_records,
+        latest_sim_records,
         ctx.db.read_frame_bytes,
         genesis_hash=GENESIS_HASH,
+        checkpoints=checkpoints,
+        public_key_pem=pub_id["public_key_pem"],
+        public_key_fingerprint=pub_id["public_key_fingerprint"],
+        expected_session_id=ctx.db.get_active_session_id(),
+        stream_cut_detected=ctx.db.is_stream_cut_simulated(),
+        checkpoint_interval=CHECKPOINT_INTERVAL,
     )
     report = VerificationReport(**report_dict)
 
@@ -110,6 +126,7 @@ async def simulate_tamper_endpoint(
         valid_records=report.valid_records,
         compromised_records=report.compromised_records,
     )
+    persist_incidents_from_report(ctx, report, attack_label=tamper_type.value)
 
     report_data = report.model_dump(mode="json")
     alert_data = build_tamper_alert_payload(
@@ -120,6 +137,8 @@ async def simulate_tamper_endpoint(
     await ctx.ws.broadcast("tamper_alert", alert_data)
     await ctx.ws.broadcast("verification_result", report_data)
     await ctx.ws.broadcast("integrity_update", ctx.capture.get_integrity_dict())
+    if tamper_meta.get("stream_cut"):
+        await ctx.ws.broadcast("stream_status", ctx.capture.get_status_dict())
 
     return TamperSimulateResponse(
         tamper_id=str(tamper_meta["tamper_id"]),
@@ -140,6 +159,7 @@ async def reset_tamper_endpoint(
 ) -> TamperResetResponse:
     ctx = request.app.state.ctx
     reset_at = utc_now_iso()
+    pub_id = ctx.signer.get_public_identity()
 
     if payload.clear_all:
         ctx.db.clear_all()
@@ -149,6 +169,8 @@ async def reset_tamper_endpoint(
                 [],
                 ctx.db.read_frame_bytes,
                 genesis_hash=GENESIS_HASH,
+                public_key_pem=pub_id["public_key_pem"],
+                public_key_fingerprint=pub_id["public_key_fingerprint"],
             )
             report = VerificationReport(**report_dict)
             await ctx.ws.broadcast("verification_result", report.model_dump(mode="json"))
@@ -161,18 +183,25 @@ async def reset_tamper_endpoint(
             restored_records=0,
             reset_at=reset_at,
             integrity_status=IntegrityStatus.EMPTY,
-            message="Cleared all stored frames, hash-chain records, and snapshots.",
+            message="Cleared all stored frames, hash-chain records, checkpoints, and incidents.",
             verification=report,
         )
 
-    reset_mode, restored_records = ctx.db.restore_snapshot()
+    reset_mode, restored_records = ctx.db.reset_simulation()
     report = None
     if security_integration.is_verification_available():
         records = ctx.db.get_all_records()
+        checkpoints = ctx.db.get_checkpoints()
         report_dict = security_integration.run_verification(
             records,
             ctx.db.read_frame_bytes,
             genesis_hash=GENESIS_HASH,
+            checkpoints=checkpoints,
+            public_key_pem=pub_id["public_key_pem"],
+            public_key_fingerprint=pub_id["public_key_fingerprint"],
+            expected_session_id=ctx.db.get_active_session_id() if records else None,
+            stream_cut_detected=False,
+            checkpoint_interval=CHECKPOINT_INTERVAL,
         )
         report = VerificationReport(**report_dict)
         ctx.db.update_integrity_state(
@@ -185,11 +214,12 @@ async def reset_tamper_endpoint(
     summary = ctx.db.get_summary()
     integrity_status = IntegrityStatus(summary["integrity_status"])
     await ctx.ws.broadcast("integrity_update", ctx.capture.get_integrity_dict())
+    await ctx.ws.broadcast("stream_status", ctx.capture.get_status_dict())
 
     msg = (
-        "Restored chain and frame bytes from pre-tamper snapshot."
+        "Discarded isolated tamper simulation copy; original chain & checkpoints verified intact."
         if reset_mode == "restore_snapshot"
-        else "No active tamper snapshot to restore; current chain state retained."
+        else "No active tamper simulation to reset; original chain retained."
     )
     return TamperResetResponse(
         reset_mode=reset_mode,

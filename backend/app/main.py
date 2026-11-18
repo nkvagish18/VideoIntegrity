@@ -1,4 +1,4 @@
-"""FastAPI application entry point for VideoIntegrity."""
+"""FastAPI application entry point for FrameSeal (Team MINUSZERO)."""
 
 from __future__ import annotations
 
@@ -15,28 +15,56 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.config import CORS_ORIGINS, DB_PATH
+from app.config import CORS_ORIGINS, DB_PATH, KEYS_DIR, UPLOADS_DIR
 from app.database.db import IntegrityDatabase
 from app.models.schemas import APIError
-from app.routes import chain, stream, tamper, verify, ws
+from app.routes import chain, checkpoints, forensics, stream, tamper, upload, verify, ws
+from app.security.signing import ProducerSigner
 from app.services import security_integration
 from app.services.video_capture import VideoCaptureManager
+from app.services.video_upload import VideoUploadManager
 from app.services.ws_manager import WebSocketManager
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("videointegrity.main")
+logger = logging.getLogger("frameseal.main")
 
 
 class AppContext:
     """Shared backend service container attached to app.state.ctx."""
 
-    def __init__(self, db_path: Path | str = DB_PATH) -> None:
-        self.db = IntegrityDatabase(db_path=db_path)
+    def __init__(
+        self,
+        db_path: Path | str = DB_PATH,
+        keys_dir: Optional[Path | str] = None,
+        uploads_dir: Optional[Path | str] = None,
+    ) -> None:
+        resolved_db = Path(db_path)
+        resolved_keys = (
+            Path(keys_dir)
+            if keys_dir is not None
+            else (KEYS_DIR if resolved_db == DB_PATH else resolved_db.parent / "keys")
+        )
+        resolved_uploads = (
+            Path(uploads_dir)
+            if uploads_dir is not None
+            else (UPLOADS_DIR if resolved_db == DB_PATH else resolved_db.parent / "uploads")
+        )
+
+        self.signer = ProducerSigner(keys_dir=resolved_keys)
+        self.db = IntegrityDatabase(db_path=resolved_db, signer=self.signer)
         self.ws = WebSocketManager()
-        self.capture = VideoCaptureManager(db=self.db, ws_manager=self.ws)
+        self.capture = VideoCaptureManager(
+            db=self.db, ws_manager=self.ws, signer=self.signer
+        )
+        self.uploads = VideoUploadManager(
+            db=self.db,
+            ws_manager=self.ws,
+            signer=self.signer,
+            uploads_dir=resolved_uploads,
+        )
         self._alert_lock = threading.Lock()
         self._alert_seq = 0
 
@@ -46,35 +74,43 @@ class AppContext:
             return self._alert_seq
 
 
-def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
-    """Application factory supporting custom DB paths for testing and production."""
+def create_app(
+    db_path: Optional[Path | str] = None,
+    keys_dir: Optional[Path | str] = None,
+    uploads_dir: Optional[Path | str] = None,
+) -> FastAPI:
     resolved_db_path = db_path if db_path is not None else DB_PATH
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         ctx = fastapi_app.state.ctx
         ctx.ws.set_event_loop(asyncio.get_running_loop())
+        pub_fp = ctx.signer.get_public_identity()["public_key_fingerprint"]
+        summary = ctx.db.get_summary()
         logger.info(
-            "VideoIntegrity backend started (db=%s, persisted_records=%d, "
-            "verification_module=%s, tamper_module=%s)",
+            "FrameSeal backend started (db=%s, persisted_records=%d, checkpoints=%d, ed25519_fp=%s...)",
             ctx.db.db_path,
-            ctx.db.get_summary()["total_records"],
-            security_integration.is_verification_available(),
-            security_integration.is_tamper_available(),
+            summary["total_records"],
+            summary["checkpoints_count"],
+            pub_fp[:16],
         )
         try:
             yield
         finally:
             ctx.capture.stop(allow_idle=True)
-            logger.info("VideoIntegrity backend shut down cleanly.")
+            logger.info("FrameSeal backend shut down cleanly.")
 
     fastapi_app = FastAPI(
-        title="VideoIntegrity API",
-        description="Real-Time Video Integrity Monitoring System using SHA-256 Hash Chaining",
-        version="1.0.0",
+        title="FrameSeal API — Team MINUSZERO",
+        description="Every Frame Sealed. Every Edit Caught. Real-Time Video Integrity & Tamper Detection System.",
+        version="2.0.0",
         lifespan=lifespan,
     )
-    fastapi_app.state.ctx = AppContext(db_path=resolved_db_path)
+    fastapi_app.state.ctx = AppContext(
+        db_path=resolved_db_path,
+        keys_dir=keys_dir,
+        uploads_dir=uploads_dir,
+    )
 
     fastapi_app.add_middleware(
         CORSMiddleware,
@@ -144,9 +180,16 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
         )
 
     @fastapi_app.get("/health", tags=["health"])
-    async def health_check() -> dict[str, object]:
+    async def health_check(request: Request) -> dict[str, object]:
+        ctx = request.app.state.ctx
+        pub_id = ctx.signer.get_public_identity()
         return {
             "status": "ok",
+            "product": "FrameSeal",
+            "team": "MINUSZERO",
+            "chain_protocol": "FS1-LINK",
+            "signature_algorithm": "Ed25519",
+            "public_key_fingerprint": pub_id["public_key_fingerprint"],
             "verification_module_loaded": security_integration.is_verification_available(),
             "tamper_module_loaded": security_integration.is_tamper_available(),
         }
@@ -155,6 +198,9 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
     fastapi_app.include_router(chain.router)
     fastapi_app.include_router(verify.router)
     fastapi_app.include_router(tamper.router)
+    fastapi_app.include_router(checkpoints.router)
+    fastapi_app.include_router(upload.router)
+    fastapi_app.include_router(forensics.router)
     fastapi_app.include_router(ws.router)
 
     return fastapi_app

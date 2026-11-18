@@ -1,13 +1,20 @@
-"""Tamper simulation engine (owned by Laptop 3).
+"""FrameSeal Seven-Scenario Tamper Simulation Engine.
 
-Provides:
-1. `simulate_tamper(...)` — exact stateless contract consumed by Laptop 1's
-   POST /api/tamper/simulate route (docs/DEVELOPMENT_GUIDE.md Section 4.3).
-   Always operates on deep copies of records and never mutates the caller's list.
-2. `IsolatedTamperSimulator` — fully isolated, non-destructive sandbox simulator
-   that copies original records and frame bytes, applies tamper attacks to the
-   test copy only, runs verification to pinpoint the first invalid frame, and
-   supports clean reset back to the original untouched state.
+All simulations operate strictly on isolated copies and NEVER modify original
+production frame bytes or chain records.
+
+Supported FrameSeal Attack Scenarios (7):
+1. erase_object         — Visually erases/blacks out a region in a copied JPEG frame (hash mismatch + visual diff).
+2. delete_frames        — Deletes a frame record from the isolated sequence (missing seq + broken link).
+3. insert_fake_frame    — Injects an unauthorized synthetic frame into the sequence.
+4. swap_frames          — Swaps two frame records in sequence.
+5. replay_old_footage   — Replays earlier footage with a stale/different session_id into the active stream.
+6. smart_chain_forgery  — Alters a frame AND recomputes the entire downstream FS1-LINK chain,
+                          exposing forgery against the producer's Ed25519-signed checkpoint.
+7. cut_video_stream     — Simulates abrupt signal loss / heartbeat timeout without a clean stop.
+
+Legacy v1.0.0 aliases (`modify_frame_bytes`, `modify_metadata`, `delete_record`,
+`reorder_records`, `break_link`) are preserved for 100% backward compatibility.
 """
 
 from __future__ import annotations
@@ -17,16 +24,38 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from app.services.hashing import GENESIS_HASH, utc_now_iso
-from app.security.verification import verify_chain
+import cv2
+import numpy as np
 
-TAMPER_TYPES: tuple[str, ...] = (
+from app.security.verification import verify_chain
+from app.services.hashing import (
+    GENESIS_HASH,
+    compute_chain_hash,
+    compute_dhash,
+    compute_frame_hash,
+    compute_fs1_chain_hash,
+    utc_now_iso,
+)
+
+FRAMSEAL_ATTACK_SCENARIOS: tuple[str, ...] = (
+    "erase_object",
+    "delete_frames",
+    "insert_fake_frame",
+    "swap_frames",
+    "replay_old_footage",
+    "smart_chain_forgery",
+    "cut_video_stream",
+)
+
+LEGACY_TAMPER_TYPES: tuple[str, ...] = (
     "modify_frame_bytes",
     "modify_metadata",
     "delete_record",
     "reorder_records",
     "break_link",
 )
+
+TAMPER_TYPES: tuple[str, ...] = LEGACY_TAMPER_TYPES + FRAMSEAL_ATTACK_SCENARIOS
 
 _TAMPER_COUNTER_LOCK = threading.Lock()
 _TAMPER_COUNTER = 0
@@ -42,7 +71,6 @@ def _next_tamper_id() -> str:
 
 
 def _corrupt_hex_hash(hex_value: str) -> str:
-    """Return a guaranteed-different 64-char lowercase hex string."""
     if not isinstance(hex_value, str) or len(hex_value) != 64:
         return "f" * 64
     flipped = "0" if hex_value[0] != "0" else "f"
@@ -56,10 +84,78 @@ def mutate_frame_bytes(raw_bytes: bytes) -> bytes:
     buf = bytearray(raw_bytes)
     if len(buf) == 0:
         return b"\x00TAMPERED"
-    # Flip a byte in the middle of the encoded payload (away from SOI/EOI markers when possible)
     flip_idx = len(buf) // 2
     buf[flip_idx] ^= 0xFF
     return bytes(buf)
+
+
+def erase_region_in_jpeg(raw_bytes: bytes) -> bytes:
+    """Visually erase a central rectangular region in a copied JPEG frame for forensic demo.
+
+    Falls back to byte-level mutation if raw_bytes is not a decodable JPEG (e.g. unit tests).
+    """
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return mutate_frame_bytes(raw_bytes)
+
+    h, w = img.shape[:2]
+    x1, y1 = int(w * 0.25), int(h * 0.25)
+    x2, y2 = int(w * 0.72), int(h * 0.72)
+
+    # Blur + paint over target region to simulate an attacker erasing an object from footage
+    roi = img[y1:y2, x1:x2]
+    if roi.size > 0:
+        blurred = cv2.GaussianBlur(roi, (51, 51), 0)
+        img[y1:y2, x1:x2] = (blurred * 0.25).astype(np.uint8)
+    cv2.rectangle(img, (x1, y1), (x2, y2), (35, 35, 220), 2)
+    cv2.putText(
+        img,
+        "[ERASED REGION - SIMULATED]",
+        (x1 + 8, max(24, y1 + 26)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (90, 90, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not ok or enc is None:
+        return mutate_frame_bytes(raw_bytes)
+    out = enc.tobytes()
+    return out if out != raw_bytes else mutate_frame_bytes(raw_bytes)
+
+
+def _generate_fake_injected_jpeg(frame_id: int) -> bytes:
+    """Create a visibly marked unauthorized JPEG frame for insert_fake_frame simulation."""
+    img = np.zeros((360, 640, 3), dtype=np.uint8)
+    img[:, :] = (32, 18, 64)
+    cv2.rectangle(img, (24, 24), (616, 336), (60, 60, 240), 3)
+    cv2.putText(
+        img,
+        "UNAUTHORIZED INJECTED FRAME",
+        (90, 165),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (110, 110, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        img,
+        f"FORGED PAYLOAD // INJECTED AT SEQ #{frame_id}",
+        (120, 215),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (200, 200, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not ok or enc is None:
+        return f"FAKE-INJECTED-FRAME-{frame_id}".encode("utf-8")
+    return enc.tobytes()
 
 
 def _find_index_by_frame_id(records: list[dict[str, Any]], frame_id: int) -> int:
@@ -84,24 +180,7 @@ def simulate_tamper(
     swap_with_frame_id: Optional[int] = None,
     details: Optional[dict[str, Any]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Apply a deterministic tamper mutation to a deep copy of records and/or frame bytes.
-
-    Args:
-        records: Ordered list of ChainRecord dicts (never mutated in place).
-        read_frame_bytes: Callback(frame_id) -> raw bytes or None.
-        write_frame_bytes: Callback(frame_id, mutated_bytes) -> None.
-        tamper_type: One of TAMPER_TYPES.
-        target_frame_id: Target frame_id (auto-selected from middle of chain if None).
-        swap_with_frame_id: Second frame_id for reorder_records (adjacent if None).
-        details: Optional type-specific hints (e.g. {"field": "timestamp"}).
-
-    Returns:
-        (mutated_records, tamper_metadata)
-
-    Raises:
-        ValueError: Invalid tamper_type or insufficient frames.
-        KeyError: Requested target_frame_id / swap_with_frame_id / frame bytes not found.
-    """
+    """Apply a controlled tamper attack strictly on a deep copy of records and isolated byte store."""
     if tamper_type not in TAMPER_TYPES:
         raise ValueError(
             f"Unsupported tamper_type '{tamper_type}'. Allowed: {', '.join(TAMPER_TYPES)}"
@@ -120,18 +199,26 @@ def simulate_tamper(
         target_idx = _find_index_by_frame_id(mutated, resolved_target_id)
 
     affected_frame_ids: list[int] = [resolved_target_id]
+    stream_cut = False
     message: str
 
-    if tamper_type == "modify_frame_bytes":
+    if tamper_type in ("modify_frame_bytes", "erase_object"):
         original_bytes = read_frame_bytes(resolved_target_id)
         if original_bytes is None:
             raise KeyError(
                 f"Original encoded frame bytes not found for frame {resolved_target_id}."
             )
-        tampered_bytes = mutate_frame_bytes(original_bytes)
+        tampered_bytes = (
+            erase_region_in_jpeg(original_bytes)
+            if tamper_type == "erase_object"
+            else mutate_frame_bytes(original_bytes)
+        )
         write_frame_bytes(resolved_target_id, tampered_bytes)
         message = (
-            f"Modified stored encoded frame bytes for frame {resolved_target_id} "
+            f"Erased visual region in isolated copy of frame #{resolved_target_id} "
+            "while leaving recorded SHA-256 & chain hashes unchanged."
+            if tamper_type == "erase_object"
+            else f"Modified stored encoded frame bytes for frame #{resolved_target_id} "
             "without updating recorded hashes."
         )
 
@@ -154,39 +241,138 @@ def simulate_tamper(
                 str(target_rec["previous_hash"])
             )
         else:
-            # Default safe mutation on timestamp for unknown metadata field names
             target_rec["timestamp"] = "1999-01-01T00:00:00.000Z"
             field = "timestamp"
         message = (
-            f"Modified metadata field '{field}' on frame {resolved_target_id} "
+            f"Modified metadata field '{field}' on frame #{resolved_target_id} "
             "without recalculating chain_hash."
         )
 
-    elif tamper_type == "delete_record":
+    elif tamper_type in ("delete_record", "delete_frames"):
         mutated.pop(target_idx)
         _reindex_records(mutated)
-        message = f"Deleted record for frame {resolved_target_id} from the stored chain."
+        message = f"Deleted frame #{resolved_target_id} from isolated chain copy."
 
-    elif tamper_type == "reorder_records":
+    elif tamper_type == "insert_fake_frame":
+        max_fid = max(int(r["frame_id"]) for r in mutated)
+        fake_fid = max_fid + 100
+        fake_bytes = _generate_fake_injected_jpeg(fake_fid)
+        write_frame_bytes(fake_fid, fake_bytes)
+        fake_fh = compute_frame_hash(fake_bytes)
+        fake_dhash = compute_dhash(fake_bytes)
+        fake_ts = utc_now_iso()
+        prev_hash = mutated[target_idx]["chain_hash"]
+        fake_ch = compute_fs1_chain_hash(prev_hash, fake_fh, fake_dhash, fake_fid, fake_ts)
+
+        fake_record = {
+            "sequence_index": target_idx + 1,
+            "frame_id": fake_fid,
+            "seq": fake_fid,
+            "session_id": mutated[target_idx].get("session_id", "default"),
+            "source_type": "injected_fake",
+            "timestamp": fake_ts,
+            "frame_hash": fake_fh,
+            "dhash": fake_dhash,
+            "previous_hash": prev_hash,
+            "chain_hash": fake_ch,
+            "chain_protocol": "FS1-LINK",
+            "checkpoint_id": None,
+            "byte_size": len(fake_bytes),
+            "encoding": "image/jpeg",
+        }
+        mutated.insert(target_idx + 1, fake_record)
+        _reindex_records(mutated)
+        affected_frame_ids = [fake_fid]
+        resolved_target_id = fake_fid
+        message = (
+            f"Inserted unauthorized fake frame #{fake_fid} after frame "
+            f"#{records[target_idx]['frame_id']} in isolated chain copy."
+        )
+
+    elif tamper_type in ("reorder_records", "swap_frames"):
         if len(mutated) < 2:
-            raise ValueError("reorder_records requires at least 2 stored frames.")
+            raise ValueError("swap_frames / reorder_records requires at least 2 stored frames.")
         if swap_with_frame_id is None:
             swap_idx = target_idx - 1 if target_idx == len(mutated) - 1 else target_idx + 1
             resolved_swap_id = int(mutated[swap_idx]["frame_id"])
         else:
             resolved_swap_id = int(swap_with_frame_id)
             if resolved_swap_id == resolved_target_id:
-                raise ValueError(
-                    "swap_with_frame_id must differ from target_frame_id for reorder_records."
-                )
+                raise ValueError("swap_with_frame_id must differ from target_frame_id.")
             swap_idx = _find_index_by_frame_id(mutated, resolved_swap_id)
 
         mutated[target_idx], mutated[swap_idx] = mutated[swap_idx], mutated[target_idx]
         _reindex_records(mutated)
         affected_frame_ids = [resolved_target_id, resolved_swap_id]
         message = (
-            f"Swapped chain positions of frame {resolved_target_id} and "
-            f"frame {resolved_swap_id}."
+            f"Swapped sequence positions of frame #{resolved_target_id} and "
+            f"frame #{resolved_swap_id}."
+        )
+
+    elif tamper_type == "replay_old_footage":
+        # Replay target frame with a stale session_id appended to the tail of the stream
+        replayed = copy.deepcopy(mutated[target_idx])
+        replayed["session_id"] = "replayed_old_session_20250101"
+        replayed["sequence_index"] = len(mutated)
+        mutated.append(replayed)
+        _reindex_records(mutated)
+        affected_frame_ids = [resolved_target_id]
+        message = (
+            f"Replayed old footage (frame #{resolved_target_id}) carrying stale session_id "
+            "'replayed_old_session_20250101' into the current session stream."
+        )
+
+    elif tamper_type == "smart_chain_forgery":
+        # Modify target frame pixels AND recompute EVERY subsequent hash link in the isolated chain!
+        # The chain looks internally consistent, EXCEPT it no longer matches the Ed25519 signed checkpoint!
+        original_bytes = read_frame_bytes(resolved_target_id)
+        if original_bytes is None:
+            raise KeyError(
+                f"Original encoded frame bytes not found for frame {resolved_target_id}."
+            )
+        forged_bytes = erase_region_in_jpeg(original_bytes)
+        write_frame_bytes(resolved_target_id, forged_bytes)
+
+        recomputed_ids: list[int] = []
+        for idx in range(target_idx, len(mutated)):
+            rec = mutated[idx]
+            fid = int(rec["frame_id"])
+            raw = forged_bytes if idx == target_idx else read_frame_bytes(fid)
+            if raw is None:
+                continue
+            new_fh = compute_frame_hash(raw)
+            new_dhash = compute_dhash(raw) if rec.get("dhash") is not None else None
+            new_prev = GENESIS_HASH if idx == 0 else str(mutated[idx - 1]["chain_hash"])
+            if new_dhash is not None and rec.get("chain_protocol", "FS1-LINK") == "FS1-LINK":
+                new_ch = compute_fs1_chain_hash(
+                    new_prev, new_fh, new_dhash, fid, str(rec["timestamp"])
+                )
+            else:
+                new_ch = compute_chain_hash(fid, str(rec["timestamp"]), new_fh, new_prev)
+
+            rec["frame_hash"] = new_fh
+            if new_dhash is not None:
+                rec["dhash"] = new_dhash
+            rec["previous_hash"] = new_prev
+            rec["chain_hash"] = new_ch
+            rec["byte_size"] = len(raw)
+            recomputed_ids.append(fid)
+
+        affected_frame_ids = recomputed_ids or [resolved_target_id]
+        message = (
+            f"Smart chain forgery: altered frame #{resolved_target_id} and recomputed "
+            f"{len(affected_frame_ids)} downstream FS1-LINK chain hashes while retaining "
+            "the producer's original Ed25519 signed checkpoint."
+        )
+
+    elif tamper_type == "cut_video_stream":
+        stream_cut = True
+        last_fid = int(mutated[-1]["frame_id"])
+        resolved_target_id = last_fid
+        affected_frame_ids = [last_fid]
+        message = (
+            f"Simulated abrupt video stream cut after frame #{last_fid} "
+            "(heartbeat timeout without signed stop signal)."
         )
 
     elif tamper_type == "break_link":
@@ -199,7 +385,7 @@ def simulate_tamper(
             target_rec["previous_hash"] = _corrupt_hex_hash(
                 str(target_rec["previous_hash"])
             )
-        message = f"Corrupted '{field}' link on frame {resolved_target_id}."
+        message = f"Corrupted '{field}' link on frame #{resolved_target_id}."
 
     tamper_metadata = {
         "tamper_id": _next_tamper_id(),
@@ -207,30 +393,28 @@ def simulate_tamper(
         "target_frame_id": resolved_target_id,
         "affected_frame_ids": affected_frame_ids,
         "applied_at": utc_now_iso(),
+        "stream_cut": stream_cut,
         "message": message,
     }
     return mutated, tamper_metadata
 
 
 class IsolatedTamperSimulator:
-    """Non-destructive isolated tamper simulation sandbox.
-
-    Copies original chain records and frame bytes into an isolated working copy
-    so production records and original frame bytes are NEVER modified.
-    Supports simulating tamper attacks, running verification against the modified
-    copy, pinpointing the first invalid frame, and resetting back to the original
-    clean state.
-    """
+    """Non-destructive isolated tamper simulation sandbox."""
 
     def __init__(
         self,
         records: list[dict[str, Any]],
         frame_bytes_source: dict[int, bytes] | Callable[[int], Optional[bytes]],
         *,
+        checkpoints: Optional[list[dict[str, Any]]] = None,
+        public_key_pem: Optional[str] = None,
         genesis_hash: str = GENESIS_HASH,
     ) -> None:
         self._genesis_hash = genesis_hash
         self._original_records: list[dict[str, Any]] = copy.deepcopy(records)
+        self._original_checkpoints: list[dict[str, Any]] = copy.deepcopy(checkpoints or [])
+        self._public_key_pem = public_key_pem
         self._original_frames: dict[int, bytes] = {}
 
         if isinstance(frame_bytes_source, dict):
@@ -245,6 +429,7 @@ class IsolatedTamperSimulator:
 
         self._working_records: list[dict[str, Any]] = copy.deepcopy(self._original_records)
         self._working_frames: dict[int, bytes] = dict(self._original_frames)
+        self._stream_cut: bool = False
         self._tamper_history: list[dict[str, Any]] = []
 
     @property
@@ -271,24 +456,25 @@ class IsolatedTamperSimulator:
         start_frame_id: Optional[int] = None,
         end_frame_id: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Run full verification against the isolated working copy."""
         return verify_chain(
             self._working_records,
             self._read_working_bytes,
             start_frame_id=start_frame_id,
             end_frame_id=end_frame_id,
             genesis_hash=self._genesis_hash,
+            checkpoints=self._original_checkpoints or None,
+            public_key_pem=self._public_key_pem,
+            stream_cut_detected=self._stream_cut,
         )
 
     def simulate(
         self,
-        tamper_type: str = "modify_frame_bytes",
+        tamper_type: str = "erase_object",
         *,
         target_frame_id: Optional[int] = None,
         swap_with_frame_id: Optional[int] = None,
         details: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """Apply tamper attack to the isolated copy only and return report + metadata."""
         mutated_records, meta = simulate_tamper(
             self._working_records,
             self._read_working_bytes,
@@ -299,6 +485,8 @@ class IsolatedTamperSimulator:
             details=details,
         )
         self._working_records = mutated_records
+        if meta.get("stream_cut"):
+            self._stream_cut = True
         self._tamper_history.append(meta)
 
         report = self.verify()
@@ -317,10 +505,10 @@ class IsolatedTamperSimulator:
         return self.simulate("modify_frame_bytes", target_frame_id=target_frame_id)
 
     def reset(self) -> dict[str, Any]:
-        """Restore the isolated working copy to the original clean snapshot and re-verify."""
         was_tampered = self.is_tampered
         self._working_records = copy.deepcopy(self._original_records)
         self._working_frames = dict(self._original_frames)
+        self._stream_cut = False
         self._tamper_history.clear()
 
         report = self.verify()
@@ -363,8 +551,11 @@ def run_isolated_simulation(
 
 
 __all__ = [
+    "FRAMSEAL_ATTACK_SCENARIOS",
     "IsolatedTamperSimulator",
+    "LEGACY_TAMPER_TYPES",
     "TAMPER_TYPES",
+    "erase_region_in_jpeg",
     "mutate_frame_bytes",
     "run_isolated_simulation",
     "simulate_tamper",

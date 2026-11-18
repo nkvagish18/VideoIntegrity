@@ -1,10 +1,4 @@
-"""Integration bridge to Laptop 3's verification.py and tamper.py modules.
-
-IMPORTANT:
-- Laptop 3 owns backend/app/security/verification.py and backend/app/security/tamper.py.
-- This module NEVER duplicates verification or tamper logic; it strictly imports
-  and delegates to Laptop 3's modules according to docs/DEVELOPMENT_GUIDE.md.
-"""
+"""Integration bridge to FrameSeal's verification.py and tamper.py modules."""
 
 from __future__ import annotations
 
@@ -12,12 +6,11 @@ import importlib
 import sys
 from typing import Any, Callable, Optional
 
-from app.config import GENESIS_HASH
+from app.config import CHECKPOINT_INTERVAL, GENESIS_HASH
 from app.models.schemas import APIError
 
 
 def _load_security_module(module_name: str) -> Any:
-    """Dynamically import Laptop 3's security module if present on disk."""
     full_name = f"app.security.{module_name}"
     try:
         if full_name in sys.modules:
@@ -29,8 +22,8 @@ def _load_security_module(module_name: str) -> Any:
                 status_code=503,
                 code="SECURITY_MODULE_UNAVAILABLE",
                 message=(
-                    f"Laptop 3's security module 'backend/app/security/{module_name}.py' "
-                    "is not yet present in this branch. Merge Laptop 3's 'security' branch to enable."
+                    f"Security module 'backend/app/security/{module_name}.py' "
+                    "is not available."
                 ),
                 details={"missing_module": full_name},
             ) from exc
@@ -60,8 +53,13 @@ def run_verification(
     start_frame_id: Optional[int] = None,
     end_frame_id: Optional[int] = None,
     genesis_hash: str = GENESIS_HASH,
+    checkpoints: Optional[list[dict[str, Any]]] = None,
+    public_key_pem: Optional[str] = None,
+    public_key_fingerprint: Optional[str] = None,
+    expected_session_id: Optional[str] = None,
+    stream_cut_detected: bool = False,
+    checkpoint_interval: int = CHECKPOINT_INTERVAL,
 ) -> dict[str, Any]:
-    """Delegate chain & frame-byte verification to Laptop 3's verification.verify_chain."""
     verification_mod = _load_security_module("verification")
     verify_fn = getattr(verification_mod, "verify_chain", None)
     if not callable(verify_fn):
@@ -76,6 +74,12 @@ def run_verification(
         start_frame_id=start_frame_id,
         end_frame_id=end_frame_id,
         genesis_hash=genesis_hash,
+        checkpoints=checkpoints,
+        public_key_pem=public_key_pem,
+        public_key_fingerprint=public_key_fingerprint,
+        expected_session_id=expected_session_id,
+        stream_cut_detected=stream_cut_detected,
+        checkpoint_interval=checkpoint_interval,
     )
 
 
@@ -89,7 +93,6 @@ def run_tamper_simulation(
     swap_with_frame_id: Optional[int] = None,
     details: Optional[dict[str, Any]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Delegate tamper simulation to Laptop 3's tamper.simulate_tamper."""
     tamper_mod = _load_security_module("tamper")
     simulate_fn = getattr(tamper_mod, "simulate_tamper", None)
     if not callable(simulate_fn):
