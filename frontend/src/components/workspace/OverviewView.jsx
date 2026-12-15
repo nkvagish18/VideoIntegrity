@@ -1,208 +1,858 @@
-import React from 'react';
+import React, { useMemo } from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
 import {
-  Radio,
-  Film,
-  CheckCircle2,
-  AlertOctagon,
-  ShieldCheck,
-  ShieldAlert,
-  Key,
-  Clock,
   Activity,
+  AlertOctagon,
   ArrowRight,
+  CheckCircle2,
+  Clock,
+  FileSearch,
+  FileText,
+  Film,
+  FlaskConical,
+  HelpCircle,
+  Key,
+  Link2,
+  Monitor,
+  QrCode,
+  Radio,
+  RotateCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
   Upload,
   Video,
-  FileSearch,
-  HelpCircle,
 } from 'lucide-react';
 import { MetricsCharts } from '../MetricsCharts';
 import { ActivityLogs } from '../ActivityLogs';
+import { OperationalHealthPanel } from './OperationalHealthPanel';
+import {
+  CommandSurface,
+  fsStaggerContainer,
+  fsStaggerItem,
+} from '../ui/CommandSurface';
+import {
+  ConnectionBadge,
+  DashboardPanel,
+  EmptyState,
+  MetricCard,
+  SectionHeader,
+  StatusIndicator,
+} from '../ui/DashboardPrimitives';
+
+function resolveIntegrityMonitor({
+  backendStatus,
+  isLoading,
+  streamState,
+  verificationReport,
+  totalFrames,
+}) {
+  if (backendStatus === 'unavailable') {
+    return {
+      stateLabel: 'Verification Unavailable',
+      tone: 'amber',
+      glow: 'amber',
+      Icon: AlertOctagon,
+      headline: 'Backend API is unreachable — unable to read vault or verify integrity.',
+      chainStatus: 'UNAVAILABLE',
+    };
+  }
+  if (isLoading) {
+    return {
+      stateLabel: 'Verifying',
+      tone: 'blue',
+      glow: 'blue',
+      Icon: RotateCw,
+      headline: 'Running cryptographic hash & Ed25519 checkpoint verification...',
+      chainStatus: 'SCANNING',
+    };
+  }
+  const repStatus = verificationReport?.status;
+  if (
+    streamState?.integrity_status === 'COMPROMISED' ||
+    repStatus === 'COMPROMISED' ||
+    streamState?.tamper_active
+  ) {
+    return {
+      stateLabel: 'Compromised',
+      tone: 'red',
+      glow: 'red',
+      Icon: ShieldAlert,
+      headline:
+        'Integrity violation detected in active vault or isolated verification report.',
+      chainStatus: 'BROKEN',
+    };
+  }
+  if (
+    totalFrames > 0 &&
+    (verificationReport?.is_valid || streamState?.integrity_status === 'INTACT')
+  ) {
+    return {
+      stateLabel: 'Integrity Verified',
+      tone: 'green',
+      glow: 'green',
+      Icon: ShieldCheck,
+      headline: 'All sealed frames, FS1-LINK chain digests & signed checkpoints verified intact.',
+      chainStatus: 'CONSISTENT',
+    };
+  }
+  return {
+    stateLabel: 'Awaiting Evidence',
+    tone: 'cyan',
+    glow: 'none',
+    Icon: Clock,
+    headline:
+      'No sealed video frames in vault yet. Capture live footage, pair mobile devices, or analyze an uploaded file.',
+    chainStatus: 'EMPTY',
+  };
+}
+
+function formatTime(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour12: false });
+  } catch {
+    return String(iso);
+  }
+}
 
 export function OverviewView({
-  streamState,
-  latestFrame,
-  checkpoints,
-  incidents,
-  verificationReport,
-  verificationHistory,
-  performanceHistory,
-  activityLogs,
+  streamState = {},
+  sources = [],
+  devices = [],
+  latestFrame = null,
+  checkpoints = [],
+  incidents = [],
+  verificationReport = null,
+  verificationHistory = [],
+  performanceHistory = [],
+  activityLogs = [],
   clearLogs,
+  backendStatus = 'connected',
+  wsState = 'DISCONNECTED',
+  wsHealth = null,
+  lastEventName = null,
+  operationalHealth = null,
+  onRefreshHealth,
+  readOnly = false,
+  lastUpdatedAt = null,
+  isLoading = false,
+  onVerifyChain,
   onNavigate,
+  onVerifySource,
   onOpenVerificationReport,
 }) {
-  const total = streamState.frames_captured || 0;
-  const tampered = verificationReport
-    ? verificationReport.compromised_records
-    : streamState.compromised_records || 0;
-  const verified = verificationReport
-    ? verificationReport.valid_records
-    : streamState.valid_records || 0;
-  const latestIncident = incidents?.[0] || null;
-  const latestCheckpoint = checkpoints?.[checkpoints.length - 1] || null;
+  const reducedMotion = useReducedMotion();
 
-  // Strictly the 6 high-clarity top KPIs
-  const cards = [
-    {
-      label: 'Integrity Status',
-      value: streamState.integrity_status,
-      sub:
-        streamState.integrity_status === 'INTACT'
-          ? 'All sealed frames verified'
-          : streamState.integrity_status === 'COMPROMISED'
-          ? 'Tampering detected'
-          : 'No sealed frames yet',
-      icon: streamState.integrity_status === 'COMPROMISED' ? ShieldAlert : ShieldCheck,
-      accent:
-        streamState.integrity_status === 'INTACT'
-          ? 'text-emerald-600 dark:text-emerald-400'
-          : streamState.integrity_status === 'COMPROMISED'
-          ? 'text-rose-600 dark:text-rose-400'
-          : 'fs-text-muted',
-    },
-    {
-      label: 'Total Frames',
-      value: total.toLocaleString(),
-      sub: 'Stored in immutable vault',
-      icon: Film,
-      accent: 'text-sky-600 dark:text-cyan-400',
-    },
-    {
-      label: 'Verified Frames',
-      value: verified.toLocaleString(),
-      sub: total > 0 ? `${Math.round((verified / total) * 100)}% verified` : 'Ready to seal',
-      icon: CheckCircle2,
-      accent: 'text-emerald-600 dark:text-emerald-400',
-    },
-    {
-      label: 'Tampered Frames',
-      value: tampered.toLocaleString(),
-      sub: tampered > 0 ? 'Inspect affected frames' : 'Zero violations',
-      icon: AlertOctagon,
-      accent: tampered > 0 ? 'text-rose-600 dark:text-rose-400' : 'fs-text-muted',
-    },
-    {
-      label: 'Stream Status',
-      value: streamState.status,
-      sub: streamState.status === 'RUNNING'
-        ? `${streamState.source || 'camera'} • ${(streamState.fps || 2.0).toFixed(1)} FPS`
-        : streamState.status === 'CUT'
-        ? 'Unexpected interruption'
-        : 'Standby',
-      icon: Radio,
-      accent:
-        streamState.status === 'RUNNING'
-          ? 'text-sky-600 dark:text-cyan-400'
-          : streamState.status === 'CUT' || streamState.status === 'ERROR'
-          ? 'text-rose-600 dark:text-rose-400'
-          : 'fs-text-muted',
-    },
-    {
-      label: 'Signed Checkpoints',
-      value: String(checkpoints.length),
-      sub: latestCheckpoint
-        ? `CP #${latestCheckpoint.checkpoint_number} (Frame #${latestCheckpoint.end_frame_id})`
-        : `Auto-signs every ${streamState.checkpoint_interval || 15} frames`,
-      icon: Key,
-      accent: 'text-violet-600 dark:text-violet-400',
-    },
-  ];
+  const isUnavailable = backendStatus === 'unavailable';
+  const isConnecting = backendStatus === 'connecting';
+
+  const totalFrames = streamState.frames_captured || 0;
+  const checkpointCount = Math.max(checkpoints?.length || 0, streamState.checkpoints_count || 0);
+  const incidentCount = Math.max(incidents?.length || 0, streamState.incidents_count || 0);
+  const latestCheckpoint = checkpoints?.[checkpoints.length - 1] || null;
+  const latestIncident = incidents?.[0] || null;
+
+  // Merge active streaming/connected sources and registered/paired devices cleanly
+  const mergedSources = useMemo(() => {
+    const byKey = new Map();
+    (sources || []).forEach((s) => {
+      const key = s.device_id || s.source_id;
+      byKey.set(key, {
+        key,
+        source_id: s.source_id,
+        device_id: s.device_id,
+        name: s.device_name || s.source_id,
+        type: s.source_type || 'stream',
+        status: (s.status || 'idle').toLowerCase(),
+        fps: s.fps,
+        total_frames: s.total_frames || 0,
+        latest_frame_id: s.latest_frame_id,
+        latest_source_seq: s.latest_source_seq,
+        latest_frame_hash: s.latest_frame_hash,
+        chain_head: s.chain_head,
+        last_heartbeat: s.last_heartbeat,
+        verification_status: s.verification_status || 'UNVERIFIED',
+      });
+    });
+
+    (devices || []).forEach((d) => {
+      const key = d.device_id || d.source_id;
+      if (byKey.has(key)) {
+        const cur = byKey.get(key);
+        byKey.set(key, {
+          ...cur,
+          type: d.device_type || cur.type,
+          status: cur.status === 'streaming' ? 'streaming' : (d.status || cur.status).toLowerCase(),
+          fps: cur.fps ?? d.fps,
+          total_frames: Math.max(cur.total_frames, d.frame_count || 0),
+          last_heartbeat: cur.last_heartbeat || d.last_heartbeat,
+        });
+      } else {
+        byKey.set(key, {
+          key,
+          source_id: d.source_id || d.device_id,
+          device_id: d.device_id,
+          name: d.device_name || d.device_id,
+          type: d.device_type || 'mobile_camera',
+          status: (d.status || 'idle').toLowerCase(),
+          fps: d.fps,
+          total_frames: d.frame_count || 0,
+          latest_frame_id: null,
+          latest_source_seq: null,
+          latest_frame_hash: null,
+          chain_head: null,
+          last_heartbeat: d.last_heartbeat,
+          verification_status: 'UNVERIFIED',
+        });
+      }
+    });
+
+    return Array.from(byKey.values());
+  }, [sources, devices]);
+
+  const activeStreamingCount = mergedSources.filter((s) =>
+    ['streaming', 'connected', 'running'].includes(s.status)
+  ).length;
+  const pairedInactiveCount = mergedSources.filter((s) =>
+    ['paused', 'idle'].includes(s.status)
+  ).length;
+
+  const monitor = resolveIntegrityMonitor({
+    backendStatus,
+    isLoading,
+    streamState,
+    verificationReport,
+    totalFrames,
+  });
+  const MonitorIcon = monitor.Icon;
 
   const verdictBadge = (verdict) => {
     if (verdict === 'INTEGRITY_VERIFIED') {
-      return {
-        label: 'INTEGRITY VERIFIED',
-        cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35',
-        Icon: ShieldCheck,
-      };
+      return { label: 'INTEGRITY VERIFIED', tone: 'green', Icon: ShieldCheck };
     }
     if (verdict === 'TAMPERING_DETECTED') {
-      return {
-        label: 'TAMPERING DETECTED',
-        cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40',
-        Icon: ShieldAlert,
-      };
+      return { label: 'TAMPERING DETECTED', tone: 'red', Icon: ShieldAlert };
     }
-    return {
-      label: 'AUTHENTICITY UNVERIFIED',
-      cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40',
-      Icon: HelpCircle,
-    };
+    return { label: 'AUTHENTICITY UNVERIFIED', tone: 'amber', Icon: HelpCircle };
   };
+
+  const quickActions = [
+    {
+      label: 'Start Live Monitoring',
+      sub: 'Capture & seal local camera',
+      tab: 'live',
+      icon: Video,
+      tone: 'cyan',
+    },
+    {
+      label: 'Connect Mobile Camera',
+      sub: 'QR pairing & WebRTC stream',
+      tab: 'multidevice',
+      icon: QrCode,
+      tone: 'blue',
+    },
+    {
+      label: 'Analyze Video',
+      sub: 'Upload & verify MP4/MOV',
+      tab: 'upload',
+      icon: Upload,
+      tone: 'green',
+    },
+    {
+      label: 'Open Attack Lab',
+      sub: 'Isolated 7-attack sandbox',
+      tab: 'attack-lab',
+      icon: FlaskConical,
+      tone: 'red',
+    },
+    {
+      label: 'View Reports',
+      sub: 'Verification & JSON export',
+      tab: 'reports',
+      icon: FileText,
+      tone: 'amber',
+    },
+  ];
 
   return (
     <div className="space-y-6">
-      {/* Prominent Primary Action Banner: Verify a Video */}
-      <div className="fs-card p-5 flex flex-wrap items-center justify-between gap-4 border-sky-500/30 dark:border-cyan-500/30">
-        <div>
-          <h2 className="font-display font-bold text-lg">
-            Verify Video Authenticity & Cryptographic Integrity
-          </h2>
-          <p className="text-xs font-mono fs-text-muted mt-0.5">
-            Upload an MP4, MOV, or AVI file to verify it against a trusted FrameSeal reference or seal a new baseline.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            onClick={() => onNavigate('upload')}
-            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-600 to-teal-600 dark:from-cyan-500 dark:to-teal-400 hover:brightness-110 text-white dark:text-slate-950 font-mono font-bold text-xs inline-flex items-center gap-2 shadow-sm transition-all"
-          >
-            <Upload className="w-4 h-4" />
-            <span>Verify a Video</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => onNavigate('live')}
-            className="px-4 py-2.5 rounded-xl fs-surface-2 hover:border-sky-500/50 font-mono font-semibold text-xs inline-flex items-center gap-2 transition-colors"
-          >
-            <Video className="w-4 h-4 text-sky-600 dark:text-cyan-400" />
-            <span>Live Monitor</span>
-          </button>
-        </div>
-      </div>
+      {/* A. WELCOME & SYSTEM COMMAND HEADER */}
+      <CommandSurface glow={monitor.tone === 'red' ? 'red' : 'none'}>
+        <SectionHeader
+          eyebrow="FORENSIC OPERATIONS"
+          title="Video Integrity Command Centre"
+          description="Monitor live capture devices, inspect cryptographic FS1-LINK chain proofs, and review real-time forensic events across paired systems."
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusIndicator
+                label={monitor.stateLabel}
+                tone={monitor.tone}
+                pulse={monitor.tone === 'red' || monitor.tone === 'blue'}
+              />
+              <ConnectionBadge label="API" state={backendStatus} />
+              <ConnectionBadge label="WS" state={wsState} />
+              {lastUpdatedAt && (
+                <span className="px-2.5 py-1 rounded-xl fs-surface-2 text-[11px] font-mono fs-text-muted">
+                  Sync {formatTime(lastUpdatedAt)}
+                </span>
+              )}
+            </div>
+          }
+        />
 
-      {/* 6 Clean Top KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-4">
-        {cards.map((c) => {
-          const Icon = c.icon;
-          return (
+        {/* Quick Actions Strip (G) integrated cleanly inside Command Header */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-5 mt-5 border-t fs-divider">
+          {quickActions.map((act) => {
+            const Icon = act.icon;
+            const iconColor =
+              act.tone === 'cyan'
+                ? 'var(--fs-cyan)'
+                : act.tone === 'blue'
+                ? 'var(--fs-blue)'
+                : act.tone === 'green'
+                ? 'var(--fs-green)'
+                : act.tone === 'red'
+                ? 'var(--fs-red)'
+                : 'var(--fs-amber)';
+
+            return (
+              <button
+                key={act.tab}
+                type="button"
+                onClick={() => onNavigate(act.tab)}
+                className="group p-3 rounded-xl fs-surface-2 fs-card-hover text-left flex items-center gap-3 fs-touch-target"
+              >
+                <div
+                  className="w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 transition-transform group-hover:scale-105"
+                  style={{
+                    backgroundColor: 'var(--fs-surface)',
+                    borderColor: 'var(--fs-border)',
+                  }}
+                >
+                  <Icon className="w-4 h-4" style={{ color: iconColor }} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="font-display font-semibold text-xs truncate">
+                    {act.label}
+                  </div>
+                  <div className="text-[10px] font-mono fs-text-subtle truncate">
+                    {act.sub}
+                  </div>
+                </div>
+                <ArrowRight className="w-3.5 h-3.5 fs-text-subtle shrink-0 opacity-60 group-hover:opacity-100" />
+              </button>
+            );
+          })}
+        </div>
+      </CommandSurface>
+
+      {/* B. FOUR KPI METRIC CARDS */}
+      <motion.div
+        variants={fsStaggerContainer}
+        initial={reducedMotion ? false : 'hidden'}
+        animate="visible"
+        className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4"
+      >
+        <motion.div variants={fsStaggerItem}>
+          <MetricCard
+            label="Sealed Frames"
+            value={totalFrames}
+            loading={isConnecting}
+            unavailable={isUnavailable}
+            icon={Film}
+            tone={totalFrames > 0 ? 'cyan' : 'neutral'}
+            sub={
+              isUnavailable
+                ? 'Backend API unavailable'
+                : totalFrames > 0
+                ? 'Immutable JPEG + SHA-256 vault'
+                : 'Awaiting live or uploaded capture'
+            }
+            onClick={() => onNavigate('explorer')}
+          />
+        </motion.div>
+
+        <motion.div variants={fsStaggerItem}>
+          <MetricCard
+            label="Active Sources"
+            value={activeStreamingCount}
+            loading={isConnecting}
+            unavailable={isUnavailable}
+            icon={Radio}
+            tone={activeStreamingCount > 0 ? 'green' : 'neutral'}
+            sub={
+              isUnavailable
+                ? 'Backend API unavailable'
+                : pairedInactiveCount > 0
+                ? `${pairedInactiveCount} paired inactive / standby`
+                : activeStreamingCount > 0
+                ? 'Streaming live into vault'
+                : 'Connect camera or pair phone'
+            }
+            onClick={() => onNavigate('multidevice')}
+          />
+        </motion.div>
+
+        <motion.div variants={fsStaggerItem}>
+          <MetricCard
+            label="Signed Checkpoints"
+            value={checkpointCount}
+            loading={isConnecting}
+            unavailable={isUnavailable}
+            icon={Key}
+            tone={checkpointCount > 0 ? 'blue' : 'neutral'}
+            sub={
+              isUnavailable
+                ? 'Backend API unavailable'
+                : latestCheckpoint
+                ? `Latest CP #${latestCheckpoint.checkpoint_number} (Frames #${latestCheckpoint.start_frame_id}–#${latestCheckpoint.end_frame_id})`
+                : `Auto-signs every ${streamState.checkpoint_interval || 15} frames`
+            }
+            onClick={() => onNavigate('checkpoints')}
+          />
+        </motion.div>
+
+        <motion.div variants={fsStaggerItem}>
+          <MetricCard
+            label="Detected Incidents"
+            value={incidentCount}
+            loading={isConnecting}
+            unavailable={isUnavailable}
+            icon={AlertOctagon}
+            tone={incidentCount > 0 ? 'red' : 'neutral'}
+            sub={
+              isUnavailable
+                ? 'Backend API unavailable'
+                : latestIncident
+                ? `Latest: ${latestIncident.incident_type}`
+                : 'Zero integrity alerts logged'
+            }
+            onClick={() => onNavigate('incidents')}
+          />
+        </motion.div>
+      </motion.div>
+
+      {/* C. CENTRAL INTEGRITY MONITORING PANEL + LATEST SEALED EVIDENCE FRAME */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <DashboardPanel
+          className="lg:col-span-7 flex flex-col justify-between"
+          glow={monitor.glow}
+          title="Integrity Monitoring Panel"
+          subtitle="Independent cryptographic audit state — never inferred from WebSocket status"
+          icon={MonitorIcon}
+          status={{
+            label: monitor.stateLabel,
+            tone: monitor.tone,
+            pulse: monitor.tone === 'red',
+          }}
+          actions={
+            <div className="flex items-center gap-2">
+              {onVerifyChain && (
+                <button
+                  type="button"
+                  onClick={onVerifyChain}
+                  disabled={isUnavailable || isLoading}
+                  className="px-3.5 py-1.5 rounded-xl font-mono font-bold text-xs inline-flex items-center gap-1.5 transition-all hover:brightness-110 disabled:opacity-45 text-white dark:text-[#0B0D12]"
+                  style={{
+                    backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
+                  }}
+                >
+                  <RotateCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                  <span>{isLoading ? 'Verifying...' : 'Run Verify'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('reports')}
+                className="px-3 py-1.5 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-xs font-mono font-semibold"
+              >
+                Reports →
+              </button>
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            {/* Integrity Explanation Banner */}
             <div
-              key={c.label}
-              className="fs-card fs-card-hover rounded-2xl p-4 flex flex-col justify-between min-h-[112px]"
+              className={`p-4 rounded-2xl border flex items-start gap-3 ${
+                monitor.tone === 'green'
+                  ? 'fs-alert-success'
+                  : monitor.tone === 'red'
+                  ? 'fs-alert-danger'
+                  : monitor.tone === 'amber'
+                  ? 'fs-alert-warning'
+                  : 'fs-alert-info'
+              }`}
             >
-              <div className="flex items-center justify-between gap-2 text-[11px] font-mono fs-text-muted">
-                <span className="uppercase tracking-wider font-semibold">{c.label}</span>
-                <Icon className={`w-4 h-4 shrink-0 ${c.accent}`} />
-              </div>
-              <div className={`mt-2 text-2xl font-bold font-mono tracking-tight ${c.accent}`}>
-                {c.value}
-              </div>
-              <div className="mt-1.5 text-[11px] font-mono fs-text-subtle truncate" title={c.sub}>
-                {c.sub}
+              <MonitorIcon
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  monitor.stateLabel === 'Verifying' && !reducedMotion ? 'animate-spin' : ''
+                }`}
+              />
+              <div className="space-y-1 min-w-0">
+                <div className="font-display font-bold text-sm">{monitor.stateLabel}</div>
+                <p className="text-xs font-mono leading-relaxed opacity-90">
+                  {monitor.headline}
+                </p>
               </div>
             </div>
-          );
-        })}
+
+            {/* Cryptographic Verification Telemetry Readout */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 font-mono text-xs">
+              <div className="p-3.5 rounded-xl fs-surface-2">
+                <div className="text-[10px] fs-text-subtle uppercase">Chain Verification</div>
+                <div
+                  className="font-bold mt-1"
+                  style={{
+                    color:
+                      monitor.chainStatus === 'CONSISTENT'
+                        ? 'var(--fs-green)'
+                        : monitor.chainStatus === 'BROKEN'
+                        ? 'var(--fs-red)'
+                        : monitor.chainStatus === 'UNAVAILABLE'
+                        ? 'var(--fs-amber)'
+                        : 'var(--fs-text)',
+                  }}
+                >
+                  {monitor.chainStatus}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl fs-surface-2">
+                <div className="text-[10px] fs-text-subtle uppercase">Last Verified Frame</div>
+                <div className="font-bold mt-1 truncate">
+                  {isUnavailable
+                    ? 'Unavailable'
+                    : latestFrame?.frame_id
+                    ? `#${latestFrame.frame_id}`
+                    : streamState?.latest_frame_id
+                    ? `#${streamState.latest_frame_id}`
+                    : 'None'}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl fs-surface-2">
+                <div className="text-[10px] fs-text-subtle uppercase">Last Checkpoint</div>
+                <div className="font-bold mt-1 truncate" style={{ color: 'var(--fs-blue)' }}>
+                  {isUnavailable
+                    ? 'Unavailable'
+                    : latestCheckpoint
+                    ? `CP #${latestCheckpoint.checkpoint_number}`
+                    : 'Pending 15f'}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl fs-surface-2">
+                <div className="text-[10px] fs-text-subtle uppercase">Verification Time</div>
+                <div className="font-bold mt-1 truncate">
+                  {verificationReport?.verified_at
+                    ? formatTime(verificationReport.verified_at)
+                    : 'Not verified yet'}
+                </div>
+              </div>
+            </div>
+
+            {/* Latest Incident Banner when present */}
+            {latestIncident && (
+              <div className="p-3.5 fs-alert-danger font-mono text-xs flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="font-bold">
+                    Latest Alert: {latestIncident.incident_type} (Frame #{latestIncident.frame_id ?? 'N/A'})
+                  </span>
+                  <div className="text-[11px] opacity-90 truncate">{latestIncident.description}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('incidents')}
+                  className="px-3 py-1 rounded-lg border font-bold text-[11px] shrink-0"
+                  style={{
+                    backgroundColor: 'var(--fs-surface)',
+                    borderColor: 'var(--fs-error-border)',
+                  }}
+                >
+                  Investigate →
+                </button>
+              </div>
+            )}
+          </div>
+        </DashboardPanel>
+
+        {/* Latest Sealed Frame Visual Card */}
+        <DashboardPanel
+          className="lg:col-span-5 flex flex-col justify-between"
+          title="Latest Sealed Frame"
+          subtitle={
+            latestFrame?.frame_id
+              ? `Source: ${latestFrame.source_id || latestFrame.source_type || 'stream'}`
+              : 'Vault visual evidence preview'
+          }
+          icon={Film}
+          actions={
+            <button
+              type="button"
+              onClick={() => onNavigate('explorer')}
+              className="text-xs font-mono font-semibold inline-flex items-center gap-1 hover:underline"
+              style={{ color: 'var(--fs-cyan)' }}
+            >
+              <span>Explorer</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          }
+        >
+          <div className="space-y-4">
+            <div
+              className="aspect-video rounded-xl border fs-divider overflow-hidden flex items-center justify-center"
+              style={{ backgroundColor: 'var(--fs-bg)' }}
+            >
+              {latestFrame?.image_base64 ? (
+                <img
+                  src={`data:image/jpeg;base64,${latestFrame.image_base64}`}
+                  alt={`Latest sealed frame #${latestFrame.frame_id}`}
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <EmptyState
+                  compact
+                  icon={Film}
+                  title={isUnavailable ? 'Vault Unavailable' : 'No Sealed Frame Yet'}
+                  description={
+                    isUnavailable
+                      ? 'Reconnect backend API to inspect vault frames.'
+                      : 'Start capturing or analyze an uploaded video to inspect sealed frame bytes.'
+                  }
+                />
+              )}
+            </div>
+
+            {latestFrame && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px] font-mono">
+                <div className="p-3 rounded-xl fs-surface-2">
+                  <div className="text-[10px] fs-text-subtle uppercase">SHA-256 Digest</div>
+                  <div
+                    className="font-bold mt-1 truncate"
+                    style={{ color: 'var(--fs-cyan)' }}
+                    title={latestFrame.frame_hash}
+                  >
+                    {latestFrame.frame_hash?.slice(0, 18)}...
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl fs-surface-2">
+                  <div className="text-[10px] fs-text-subtle uppercase">Chain Head</div>
+                  <div
+                    className="font-bold mt-1 truncate"
+                    style={{ color: 'var(--fs-blue)' }}
+                    title={latestFrame.chain_hash}
+                  >
+                    {latestFrame.chain_hash?.slice(0, 18)}...
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </DashboardPanel>
       </div>
 
-      {/* Recent Verifications Section */}
-      <div className="fs-card overflow-hidden">
-        <div className="px-5 py-3.5 border-b fs-divider flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-mono font-bold uppercase tracking-wider">
-            <FileSearch className="w-4 h-4 text-sky-600 dark:text-cyan-400" />
-            <span>Recent Verifications ({(verificationHistory || []).length})</span>
-          </div>
+      {/* D. LIVE SOURCE MONITORING CARDS */}
+      <DashboardPanel
+        title={`Live Source Monitoring (${mergedSources.length})`}
+        subtitle="Distinguishes active live streams from connected or paired-but-inactive devices"
+        icon={Radio}
+        status={{
+          label: `${activeStreamingCount} ACTIVE`,
+          tone: activeStreamingCount > 0 ? 'green' : 'neutral',
+        }}
+        actions={
           <button
-            onClick={() => onNavigate('upload')}
-            className="text-xs font-mono text-sky-600 dark:text-cyan-400 hover:underline font-semibold"
+            type="button"
+            onClick={() => onNavigate('multidevice')}
+            className="text-xs font-mono font-semibold hover:underline"
+            style={{ color: 'var(--fs-cyan)' }}
           >
-            New Video Verification →
+            Open Multi-Device Wall →
           </button>
-        </div>
+        }
+      >
+        {isUnavailable ? (
+          <EmptyState
+            icon={Radio}
+            title="Source Telemetry Unavailable"
+            description="Backend connection is offline. Start FastAPI and refresh to monitor connected mobile and webcam sources."
+          />
+        ) : mergedSources.length === 0 ? (
+          <EmptyState
+            icon={Smartphone}
+            title="No Camera Sources Paired or Streaming"
+            description="Launch Live Monitor for laptop webcam capture or pair phones with QR codes in Multi-Device Wall."
+            action={
+              <div className="flex flex-wrap justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('multidevice')}
+                  className="px-4 py-2 rounded-xl font-mono font-bold text-xs text-white dark:text-[#0B0D12]"
+                  style={{
+                    backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
+                  }}
+                >
+                  Pair Mobile Camera
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('live')}
+                  className="px-4 py-2 rounded-xl fs-card fs-card-hover font-mono font-semibold text-xs"
+                >
+                  Open Live Monitor
+                </button>
+              </div>
+            }
+          />
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {mergedSources.map((src) => {
+              const isStreaming = src.status === 'streaming' || src.status === 'running';
+              const isConnected = src.status === 'connected';
+              const isInactive = src.status === 'paused' || src.status === 'idle';
+              const connStateLabel = isStreaming
+                ? 'STREAMING'
+                : isConnected
+                ? 'CONNECTED'
+                : isInactive
+                ? 'PAIRED / INACTIVE'
+                : src.status.toUpperCase();
+              const connTone = isStreaming
+                ? 'green'
+                : isConnected
+                ? 'cyan'
+                : isInactive
+                ? 'amber'
+                : 'neutral';
 
+              const verTone =
+                src.verification_status === 'COMPROMISED'
+                  ? 'red'
+                  : src.verification_status === 'INTACT'
+                  ? 'green'
+                  : 'neutral';
+
+              const DeviceIcon =
+                src.type === 'mobile_camera'
+                  ? Smartphone
+                  : src.type === 'upload'
+                  ? Film
+                  : Monitor;
+
+              return (
+                <CommandSurface key={src.key} compact variant="recessed" hoverable>
+                  <div className="flex items-start justify-between gap-2 pb-3 border-b fs-divider">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className="w-8 h-8 rounded-xl border flex items-center justify-center shrink-0"
+                        style={{
+                          backgroundColor: 'var(--fs-surface)',
+                          borderColor: 'var(--fs-border)',
+                        }}
+                      >
+                        <DeviceIcon className="w-4 h-4" style={{ color: 'var(--fs-cyan)' }} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-display font-bold text-sm truncate" title={src.name}>
+                          {src.name}
+                        </div>
+                        <div className="text-[10px] font-mono fs-text-subtle truncate">
+                          {src.type} • {src.source_id}
+                        </div>
+                      </div>
+                    </div>
+                    <StatusIndicator
+                      size="xs"
+                      label={connStateLabel}
+                      tone={connTone}
+                      pulse={isStreaming}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 pt-3 font-mono text-[11px]">
+                    <div>
+                      <span className="text-[10px] fs-text-subtle block">FPS</span>
+                      <span className="font-bold">
+                        {isStreaming && src.fps ? `${Number(src.fps).toFixed(1)}` : '—'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] fs-text-subtle block">LATEST #</span>
+                      <span className="font-bold">
+                        {src.latest_frame_id ? `#${src.latest_frame_id}` : `${src.total_frames}f`}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] fs-text-subtle block">INTEGRITY</span>
+                      <StatusIndicator
+                        size="xs"
+                        label={src.verification_status}
+                        tone={verTone}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-3 pt-2.5 border-t fs-divider flex items-center justify-between gap-2 text-[10px] font-mono">
+                    <span className="fs-text-muted truncate" title={src.chain_head || ''}>
+                      Head: {src.chain_head ? `${src.chain_head.slice(0, 12)}...` : '—'}
+                    </span>
+                    {onVerifySource && src.total_frames > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onVerifySource(src.source_id)}
+                        className="px-2.5 py-1 rounded-lg border font-bold shrink-0 hover:brightness-110"
+                        style={{
+                          backgroundColor: 'var(--fs-surface)',
+                          borderColor: 'var(--fs-border-strong)',
+                          color: 'var(--fs-cyan)',
+                        }}
+                      >
+                        Verify Source
+                      </button>
+                    )}
+                  </div>
+                </CommandSurface>
+              );
+            })}
+          </div>
+        )}
+      </DashboardPanel>
+
+      {/* F. PERFORMANCE ANALYTICS */}
+      <MetricsCharts
+        performanceHistory={performanceHistory}
+        verificationHistory={verificationHistory}
+        incidents={incidents}
+        fps={streamState?.status === 'RUNNING' ? streamState?.fps : null}
+      />
+
+      {/* RECENT UPLOADED VIDEO VERIFICATIONS TABLE */}
+      <DashboardPanel
+        title={`Recent Video Verifications (${(verificationHistory || []).length})`}
+        subtitle="Cryptographic reference audits completed against uploaded media files"
+        icon={FileSearch}
+        padding="none"
+        actions={
+          <button
+            type="button"
+            onClick={() => onNavigate('upload')}
+            className="text-xs font-mono font-semibold hover:underline"
+            style={{ color: 'var(--fs-cyan)' }}
+          >
+            New Video Analysis →
+          </button>
+        }
+      >
         {!verificationHistory || verificationHistory.length === 0 ? (
-          <div className="p-8 text-center font-mono text-xs fs-text-muted">
-            No video verifications completed yet. Click <strong>Verify a Video</strong> above to run your first check.
+          <div className="p-6">
+            <EmptyState
+              compact
+              icon={FileSearch}
+              title="No Video Analyses Completed Yet"
+              description="Upload an MP4, MOV, or AVI file in Video Analysis to seal a trusted reference or verify candidate footage."
+            />
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -210,32 +860,23 @@ export function OverviewView({
               <thead className="fs-page-alt text-[10px] uppercase fs-text-subtle border-b fs-divider">
                 <tr>
                   <th className="py-3 px-4">Video Filename</th>
-                  <th className="py-3 px-4">Verification Result</th>
-                  <th className="py-3 px-4">Frames Analyzed</th>
-                  <th className="py-3 px-4">Time Taken</th>
-                  <th className="py-3 px-4">Date & Time (UTC)</th>
+                  <th className="py-3 px-4">Result</th>
+                  <th className="py-3 px-4">Frames</th>
+                  <th className="py-3 px-4">Duration</th>
+                  <th className="py-3 px-4">Timestamp (UTC)</th>
                   <th className="py-3 px-4 text-right">Report</th>
                 </tr>
               </thead>
               <tbody className="divide-y fs-divider">
                 {verificationHistory.slice(0, 8).map((item) => {
                   const badge = verdictBadge(item.verdict);
-                  const BadgeIcon = badge.Icon;
                   return (
-                    <tr
-                      key={item.job_id}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                    >
+                    <tr key={item.job_id} className="hover:bg-white/[0.02] transition-colors">
                       <td className="py-3 px-4 font-semibold max-w-[220px] truncate" title={item.filename}>
                         {item.filename}
                       </td>
                       <td className="py-3 px-4">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10px] font-bold ${badge.cls}`}
-                        >
-                          <BadgeIcon className="w-3 h-3" />
-                          <span>{badge.label}</span>
-                        </span>
+                        <StatusIndicator size="xs" label={badge.label} tone={badge.tone} />
                       </td>
                       <td className="py-3 px-4">
                         {item.verified_frames}/{item.total_frames}
@@ -248,8 +889,10 @@ export function OverviewView({
                       </td>
                       <td className="py-3 px-4 text-right">
                         <button
+                          type="button"
                           onClick={() => onOpenVerificationReport?.(item)}
-                          className="px-3 py-1 rounded-lg fs-surface-2 hover:border-sky-500/50 text-[11px] font-semibold text-sky-700 dark:text-cyan-300"
+                          className="px-3 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[11px] font-semibold"
+                          style={{ color: 'var(--fs-cyan)' }}
                         >
                           Open Report
                         </button>
@@ -261,97 +904,26 @@ export function OverviewView({
             </table>
           </div>
         )}
-      </div>
+      </DashboardPanel>
 
-      {/* Main Split: Latest Sealed Frame + Real-Time Ingestion Chart & Latest Incident */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        <div className="lg:col-span-5 fs-card rounded-2xl overflow-hidden flex flex-col">
-          <div className="px-5 py-3.5 border-b fs-divider flex items-center justify-between">
-            <span className="text-xs font-mono font-bold uppercase tracking-wider">
-              Latest Sealed Frame
-            </span>
-            <button
-              onClick={() => onNavigate('explorer')}
-              className="text-xs font-mono text-sky-600 dark:text-cyan-400 hover:underline flex items-center gap-1 font-semibold"
-            >
-              <span>Frame Explorer</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-            <div className="aspect-video rounded-xl fs-surface-2 overflow-hidden flex items-center justify-center">
-              {latestFrame?.image_base64 ? (
-                <img
-                  src={`data:image/jpeg;base64,${latestFrame.image_base64}`}
-                  alt="Latest Sealed Frame"
-                  className="w-full h-full object-contain bg-slate-950"
-                />
-              ) : (
-                <div className="text-center p-6 font-mono text-xs fs-text-muted space-y-2">
-                  <Activity className="w-8 h-8 mx-auto opacity-40" />
-                  <div>No frames sealed yet.</div>
-                </div>
-              )}
-            </div>
+      {/* E. OPERATIONAL HEALTH & AUTHORIZATION TELEMETRY */}
+      <OperationalHealthPanel
+        health={operationalHealth}
+        backendStatus={backendStatus}
+        wsState={wsState}
+        wsHealth={wsHealth}
+        streamState={streamState}
+        sources={sources}
+        devices={devices}
+        checkpoints={checkpoints}
+        lastEventName={lastEventName}
+        lastUpdatedAt={lastUpdatedAt}
+        readOnly={readOnly}
+        onRefresh={onRefreshHealth}
+        compact
+      />
 
-            {latestFrame && (
-              <div className="grid grid-cols-2 gap-2.5 text-[11px] font-mono">
-                <div className="p-2.5 rounded-xl fs-surface-2">
-                  <div className="fs-text-subtle text-[10px]">FRAME / SOURCE</div>
-                  <div className="font-bold mt-0.5">
-                    #{latestFrame.frame_id} ({latestFrame.source_type || 'stream'})
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-xl fs-surface-2">
-                  <div className="fs-text-subtle text-[10px]">SHA-256 FINGERPRINT</div>
-                  <div className="font-bold text-sky-700 dark:text-cyan-300 mt-0.5 truncate">
-                    {latestFrame.frame_hash?.slice(0, 16)}...
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="lg:col-span-7 flex flex-col gap-6">
-          <div className="flex-1 min-h-[260px]">
-            <MetricsCharts performanceHistory={performanceHistory} />
-          </div>
-
-          <div className="fs-card rounded-2xl p-5">
-            <div className="flex items-center justify-between gap-2 mb-3">
-              <span className="text-xs font-mono font-bold uppercase tracking-wider flex items-center gap-2">
-                <Clock className="w-4 h-4 text-sky-600 dark:text-cyan-400" />
-                <span>Latest Security Incident</span>
-              </span>
-              <button
-                onClick={() => onNavigate('incidents')}
-                className="text-xs font-mono text-sky-600 dark:text-cyan-400 hover:underline font-semibold"
-              >
-                Incident Forensics →
-              </button>
-            </div>
-            {latestIncident ? (
-              <div className="fs-alert-danger p-3.5 text-xs font-mono space-y-1">
-                <div className="flex items-center justify-between font-bold text-rose-700 dark:text-rose-300">
-                  <span>
-                    {latestIncident.incident_type} (Frame #{latestIncident.frame_id ?? 'N/A'})
-                  </span>
-                  <span>{latestIncident.severity}</span>
-                </div>
-                <p>{latestIncident.description}</p>
-                <div className="text-[10px] opacity-75">{latestIncident.timestamp}</div>
-              </div>
-            ) : (
-              <div className="p-3.5 rounded-xl fs-surface-2 text-xs font-mono fs-text-muted">
-                No security incidents recorded in the active session.
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Real-Time Activity Logs */}
+      {/* F. REAL-TIME ACTIVITY TIMELINE */}
       <ActivityLogs activityLogs={activityLogs} onClearLogs={clearLogs} />
     </div>
   );

@@ -45,6 +45,10 @@ FRAMSEAL_ATTACK_SCENARIOS: tuple[str, ...] = (
     "replay_old_footage",
     "smart_chain_forgery",
     "cut_video_stream",
+    # FrameSeal 2.0 direct aliases
+    "pixel_manipulation",
+    "chain_alteration",
+    "checkpoint_alteration",
 )
 
 LEGACY_TAMPER_TYPES: tuple[str, ...] = (
@@ -179,6 +183,8 @@ def simulate_tamper(
     target_frame_id: Optional[int] = None,
     swap_with_frame_id: Optional[int] = None,
     details: Optional[dict[str, Any]] = None,
+    *,
+    checkpoints: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply a controlled tamper attack strictly on a deep copy of records and isolated byte store."""
     if tamper_type not in TAMPER_TYPES:
@@ -192,7 +198,10 @@ def simulate_tamper(
     opts = details or {}
 
     if target_frame_id is None:
-        target_idx = len(mutated) // 2
+        if tamper_type in ("delete_record", "delete_frames") and len(mutated) == 2:
+            target_idx = 0
+        else:
+            target_idx = len(mutated) // 2
         resolved_target_id = int(mutated[target_idx]["frame_id"])
     else:
         resolved_target_id = int(target_frame_id)
@@ -200,9 +209,10 @@ def simulate_tamper(
 
     affected_frame_ids: list[int] = [resolved_target_id]
     stream_cut = False
+    extra_meta: dict[str, Any] = {}
     message: str
 
-    if tamper_type in ("modify_frame_bytes", "erase_object"):
+    if tamper_type in ("modify_frame_bytes", "erase_object", "pixel_manipulation"):
         original_bytes = read_frame_bytes(resolved_target_id)
         if original_bytes is None:
             raise KeyError(
@@ -210,14 +220,14 @@ def simulate_tamper(
             )
         tampered_bytes = (
             erase_region_in_jpeg(original_bytes)
-            if tamper_type == "erase_object"
+            if tamper_type in ("erase_object", "pixel_manipulation")
             else mutate_frame_bytes(original_bytes)
         )
         write_frame_bytes(resolved_target_id, tampered_bytes)
         message = (
-            f"Erased visual region in isolated copy of frame #{resolved_target_id} "
+            f"Manipulated pixel data in isolated copy of frame #{resolved_target_id} "
             "while leaving recorded SHA-256 & chain hashes unchanged."
-            if tamper_type == "erase_object"
+            if tamper_type in ("erase_object", "pixel_manipulation")
             else f"Modified stored encoded frame bytes for frame #{resolved_target_id} "
             "without updating recorded hashes."
         )
@@ -264,17 +274,41 @@ def simulate_tamper(
         prev_hash = mutated[target_idx]["chain_hash"]
         fake_ch = compute_fs1_chain_hash(prev_hash, fake_fh, fake_dhash, fake_fid, fake_ts)
 
+        anchor = mutated[target_idx]
+        fake_src_seq = (
+            int(anchor["source_seq"]) + 100
+            if anchor.get("source_seq") is not None
+            else None
+        )
+        fake_src_prev = (
+            anchor.get("source_chain_hash") or prev_hash
+            if fake_src_seq is not None
+            else None
+        )
+        fake_src_chain = (
+            compute_fs1_chain_hash(fake_src_prev, fake_fh, fake_dhash, fake_src_seq, fake_ts)
+            if fake_src_seq is not None and fake_src_prev is not None
+            else None
+        )
+
         fake_record = {
             "sequence_index": target_idx + 1,
             "frame_id": fake_fid,
             "seq": fake_fid,
-            "session_id": mutated[target_idx].get("session_id", "default"),
+            "session_id": anchor.get("session_id", "default"),
             "source_type": "injected_fake",
+            "device_id": anchor.get("device_id") or "dev_laptop_webcam",
+            "source_id": anchor.get("source_id"),
+            "source_seq": fake_src_seq,
+            "client_seq": fake_src_seq,
             "timestamp": fake_ts,
             "frame_hash": fake_fh,
             "dhash": fake_dhash,
             "previous_hash": prev_hash,
             "chain_hash": fake_ch,
+            "source_previous_hash": fake_src_prev,
+            "source_chain_hash": fake_src_chain,
+            "ingestion_status": "injected_fake",
             "chain_protocol": "FS1-LINK",
             "checkpoint_id": None,
             "byte_size": len(fake_bytes),
@@ -322,6 +356,77 @@ def simulate_tamper(
             "'replayed_old_session_20250101' into the current session stream."
         )
 
+    elif tamper_type == "chain_alteration":
+        field = str(opts.get("field", "chain_hash"))
+        target_rec = mutated[target_idx]
+        if field == "previous_hash":
+            target_rec["previous_hash"] = _corrupt_hex_hash(str(target_rec["previous_hash"]))
+            if target_rec.get("source_previous_hash"):
+                target_rec["source_previous_hash"] = _corrupt_hex_hash(
+                    str(target_rec["source_previous_hash"])
+                )
+        else:
+            field = "chain_hash"
+            target_rec["chain_hash"] = _corrupt_hex_hash(str(target_rec["chain_hash"]))
+            if target_rec.get("source_chain_hash"):
+                target_rec["source_chain_hash"] = _corrupt_hex_hash(
+                    str(target_rec["source_chain_hash"])
+                )
+        message = (
+            f"Modified '{field}' hash link on frame #{resolved_target_id} in isolated copy "
+            "without altering image bytes or updating downstream links."
+        )
+
+    elif tamper_type == "checkpoint_alteration":
+        mutated_cps = copy.deepcopy(checkpoints or [])
+        if not mutated_cps:
+            raise ValueError(
+                "Signed checkpoint data alteration requires at least 1 Ed25519 signed checkpoint "
+                "(capture or extract at least 15 frames first)."
+            )
+        req_cp_num = opts.get("checkpoint_number")
+        target_cp = None
+        if req_cp_num is not None:
+            for cp in mutated_cps:
+                if int(cp["checkpoint_number"]) == int(req_cp_num):
+                    target_cp = cp
+                    break
+        if target_cp is None:
+            for cp in mutated_cps:
+                if int(cp["start_frame_id"]) <= resolved_target_id <= int(cp["end_frame_id"]):
+                    target_cp = cp
+                    break
+        if target_cp is None:
+            target_cp = mutated_cps[-1]
+
+        original_cp = copy.deepcopy(target_cp)
+        cp_field = str(opts.get("field", "chain_head"))
+        if cp_field == "signature_hex":
+            sig = str(target_cp.get("signature_hex", ""))
+            target_cp["signature_hex"] = (("1" if not sig.startswith("1") else "2") + sig[1:]) if sig else "0" * 128
+        else:
+            cp_field = "chain_head"
+            target_cp["chain_head"] = _corrupt_hex_hash(str(target_cp.get("chain_head", "")))
+
+        end_fid = int(target_cp["end_frame_id"])
+        # Keep resolved_target_id on an existing frame in mutated if available, else end_fid
+        try:
+            _find_index_by_frame_id(mutated, end_fid)
+            resolved_target_id = end_fid
+        except KeyError:
+            pass
+        affected_frame_ids = [resolved_target_id]
+        extra_meta["mutated_checkpoints"] = mutated_cps
+        extra_meta["original_checkpoint"] = original_cp
+        extra_meta["altered_checkpoint"] = copy.deepcopy(target_cp)
+        extra_meta["altered_checkpoint_number"] = int(target_cp["checkpoint_number"])
+        extra_meta["altered_checkpoint_field"] = cp_field
+        message = (
+            f"Altered signed Checkpoint #{target_cp['checkpoint_number']} ({cp_field}) on isolated "
+            f"checkpoint copy (frames {target_cp['start_frame_id']}-{target_cp['end_frame_id']}); "
+            "Ed25519 signature verification and checkpoint chain binding are invalidated."
+        )
+
     elif tamper_type == "smart_chain_forgery":
         # Modify target frame pixels AND recompute EVERY subsequent hash link in the isolated chain!
         # The chain looks internally consistent, EXCEPT it no longer matches the Ed25519 signed checkpoint!
@@ -342,7 +447,11 @@ def simulate_tamper(
                 continue
             new_fh = compute_frame_hash(raw)
             new_dhash = compute_dhash(raw) if rec.get("dhash") is not None else None
-            new_prev = GENESIS_HASH if idx == 0 else str(mutated[idx - 1]["chain_hash"])
+            new_prev = (
+                str(rec.get("previous_hash") or GENESIS_HASH)
+                if idx == 0
+                else str(mutated[idx - 1]["chain_hash"])
+            )
             if new_dhash is not None and rec.get("chain_protocol", "FS1-LINK") == "FS1-LINK":
                 new_ch = compute_fs1_chain_hash(
                     new_prev, new_fh, new_dhash, fid, str(rec["timestamp"])
@@ -355,6 +464,18 @@ def simulate_tamper(
                 rec["dhash"] = new_dhash
             rec["previous_hash"] = new_prev
             rec["chain_hash"] = new_ch
+            if rec.get("source_chain_hash") is not None:
+                src_seq = int(rec.get("source_seq") or (idx + 1))
+                src_prev = (
+                    str(rec.get("source_previous_hash") or GENESIS_HASH)
+                    if idx == 0
+                    else str(mutated[idx - 1].get("source_chain_hash") or GENESIS_HASH)
+                )
+                src_dhash = new_dhash or compute_dhash(raw)
+                rec["source_previous_hash"] = src_prev
+                rec["source_chain_hash"] = compute_fs1_chain_hash(
+                    src_prev, new_fh, src_dhash, src_seq, str(rec["timestamp"])
+                )
             rec["byte_size"] = len(raw)
             recomputed_ids.append(fid)
 
@@ -395,6 +516,7 @@ def simulate_tamper(
         "applied_at": utc_now_iso(),
         "stream_cut": stream_cut,
         "message": message,
+        **extra_meta,
     }
     return mutated, tamper_metadata
 
@@ -429,12 +551,17 @@ class IsolatedTamperSimulator:
 
         self._working_records: list[dict[str, Any]] = copy.deepcopy(self._original_records)
         self._working_frames: dict[int, bytes] = dict(self._original_frames)
+        self._working_checkpoints: list[dict[str, Any]] = copy.deepcopy(self._original_checkpoints)
         self._stream_cut: bool = False
         self._tamper_history: list[dict[str, Any]] = []
 
     @property
     def working_records(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._working_records)
+
+    @property
+    def working_checkpoints(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._working_checkpoints)
 
     @property
     def tamper_history(self) -> list[dict[str, Any]]:
@@ -462,7 +589,7 @@ class IsolatedTamperSimulator:
             start_frame_id=start_frame_id,
             end_frame_id=end_frame_id,
             genesis_hash=self._genesis_hash,
-            checkpoints=self._original_checkpoints or None,
+            checkpoints=self._working_checkpoints or None,
             public_key_pem=self._public_key_pem,
             stream_cut_detected=self._stream_cut,
         )
@@ -483,8 +610,11 @@ class IsolatedTamperSimulator:
             target_frame_id=target_frame_id,
             swap_with_frame_id=swap_with_frame_id,
             details=details,
+            checkpoints=self._working_checkpoints,
         )
         self._working_records = mutated_records
+        if "mutated_checkpoints" in meta:
+            self._working_checkpoints = meta.pop("mutated_checkpoints")
         if meta.get("stream_cut"):
             self._stream_cut = True
         self._tamper_history.append(meta)
@@ -508,6 +638,7 @@ class IsolatedTamperSimulator:
         was_tampered = self.is_tampered
         self._working_records = copy.deepcopy(self._original_records)
         self._working_frames = dict(self._original_frames)
+        self._working_checkpoints = copy.deepcopy(self._original_checkpoints)
         self._stream_cut = False
         self._tamper_history.clear()
 

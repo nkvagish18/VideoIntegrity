@@ -34,9 +34,21 @@ UPLOADS_DIR: Path = Path(
 CROPS_DIR: Path = Path(
     os.getenv("FRAMESEAL_CROPS_DIR", str(DATA_DIR / "crops"))
 )
+REPO_ROOT: Path = BACKEND_ROOT.parent
+CERTS_DIR: Path = Path(
+    os.getenv("FRAMESEAL_CERTS_DIR", str(REPO_ROOT / "certs"))
+)
+FRONTEND_PORT: int = int(os.getenv("FRAMESEAL_FRONTEND_PORT", "5173"))
 
-HOST: str = os.getenv("VIDEOINTEGRITY_HOST", "0.0.0.0")
+HOST: str = os.getenv("VIDEOINTEGRITY_HOST", "127.0.0.1")
 PORT: int = int(os.getenv("VIDEOINTEGRITY_PORT", "8000"))
+
+STRICT_HOST_AUTH: bool = os.getenv("FRAMESEAL_STRICT_HOST_AUTH", "0") == "1"
+HOST_SECRET_ENV: str = os.getenv("FRAMESEAL_HOST_SECRET", "")
+OBSERVER_INVITE_TTL_SEC: int = int(os.getenv("FRAMESEAL_OBSERVER_INVITE_TTL", "600"))
+OBSERVER_SESSION_TTL_SEC: int = int(os.getenv("FRAMESEAL_OBSERVER_SESSION_TTL", "14400"))
+WS_TICKET_TTL_SEC: int = int(os.getenv("FRAMESEAL_WS_TICKET_TTL", "45"))
+OBSERVER_COOKIE_NAME: str = "fs_observer_session"
 
 CORS_ORIGINS: list[str] = [
     origin.strip()

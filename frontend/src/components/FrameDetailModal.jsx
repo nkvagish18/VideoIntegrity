@@ -26,7 +26,7 @@ export function FrameDetailModal({ frame, onClose, isViolated = false, violation
   const serializedPayload = fs1LinkPayload(frame);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-fs-fade">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fs-fade">
       <div className="relative w-full max-w-2xl fs-card rounded-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-6 py-4 border-b fs-divider flex items-center justify-between">
@@ -62,7 +62,7 @@ export function FrameDetailModal({ frame, onClose, isViolated = false, violation
 
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg fs-text-muted hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+            className="p-1.5 rounded-lg fs-text-muted hover:bg-[var(--fs-surface-2)] transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -94,7 +94,10 @@ export function FrameDetailModal({ frame, onClose, isViolated = false, violation
 
           {/* Frame Preview & Metadata */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="md:col-span-1 rounded-xl overflow-hidden border fs-divider bg-slate-900 aspect-video flex items-center justify-center">
+            <div
+              className="md:col-span-1 rounded-xl overflow-hidden border fs-divider aspect-video flex items-center justify-center"
+              style={{ backgroundColor: 'var(--fs-bg)' }}
+            >
               <img
                 src={
                   frame.image_base64
@@ -180,7 +183,8 @@ export function FrameDetailModal({ frame, onClose, isViolated = false, violation
                     </button>
                   </div>
                   <div
-                    className={`p-2.5 rounded-lg bg-white dark:bg-slate-950 border fs-divider break-all select-all ${item.color}`}
+                    className={`p-2.5 rounded-lg border fs-divider break-all select-all ${item.color}`}
+                    style={{ backgroundColor: 'var(--fs-bg)' }}
                   >
                     {item.value}
                   </div>
@@ -206,7 +210,10 @@ export function FrameDetailModal({ frame, onClose, isViolated = false, violation
                   <span>{copiedKey === 'canon' ? 'Copied' : 'Copy'}</span>
                 </button>
               </div>
-              <pre className="p-2.5 rounded-lg bg-white dark:bg-slate-950 border fs-divider text-[11px] whitespace-pre-wrap break-all">
+              <pre
+                className="p-2.5 rounded-lg border fs-divider text-[11px] whitespace-pre-wrap break-all"
+                style={{ backgroundColor: 'var(--fs-bg)' }}
+              >
                 {serializedPayload}
               </pre>
             </div>

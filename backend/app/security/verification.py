@@ -193,6 +193,8 @@ def verify_chain(
     public_key_pem: Optional[str] = None,
     public_key_fingerprint: Optional[str] = None,
     expected_session_id: Optional[str] = None,
+    expected_sessions_by_device: Optional[dict[str, str]] = None,
+    device_id: Optional[str] = None,
     stream_cut_detected: bool = False,
     checkpoint_interval: int = 15,
 ) -> dict[str, Any]:
@@ -209,6 +211,8 @@ def verify_chain(
         if start_frame_id is not None and fid < start_frame_id:
             continue
         if end_frame_id is not None and fid > end_frame_id:
+            continue
+        if device_id is not None and str(rec.get("device_id") or "") != device_id:
             continue
         indexed_records.append((full_pos, rec))
 
@@ -286,6 +290,12 @@ def verify_chain(
         stored_chain_hash = rec.get("chain_hash")
         rec_session_id = str(rec.get("session_id", baseline_session or "default"))
         rec_source_type = str(rec.get("source_type", "webcam"))
+        rec_device_id = str(rec.get("device_id") or "dev_laptop_webcam")
+        expected_rec_session = (
+            expected_sessions_by_device[rec_device_id]
+            if expected_sessions_by_device and rec_device_id in expected_sessions_by_device
+            else baseline_session
+        )
 
         # 0. Inserted synthetic/untrusted fake frame marker or replay session mismatch
         if rec_source_type == "injected_fake":
@@ -302,17 +312,17 @@ def verify_chain(
                 actual="UNTRUSTED_INSERTED_FRAME",
             )
 
-        if baseline_session and rec_session_id != baseline_session:
+        if expected_rec_session and rec_session_id != expected_rec_session:
             record_violation(
                 scope_idx,
                 sequence_index=seq_idx,
                 frame_id=frame_id,
                 violation_type="REPLAY_ATTACK_DETECTED",
                 message=(
-                    f"Replay attack detected on frame #{frame_id}: session_id "
-                    f"'{rec_session_id}' does not match active session '{baseline_session}'."
+                    f"Replay attack detected on frame #{frame_id} (device '{rec_device_id}'): session_id "
+                    f"'{rec_session_id}' does not match authorized session '{expected_rec_session}'."
                 ),
-                expected=baseline_session,
+                expected=expected_rec_session,
                 actual=rec_session_id,
             )
 
@@ -606,6 +616,257 @@ def verify_chain(
     }
 
 
+def verify_source_chain(
+    source_records: list[dict[str, Any]],
+    frame_bytes_loader: Callable[[int], Optional[bytes]],
+    *,
+    source_id: str,
+    genesis_hash: str = GENESIS_HASH,
+    expected_session_id: Optional[str] = None,
+    checkpoints: Optional[list[dict[str, Any]]] = None,
+    public_key_pem: Optional[str] = None,
+    public_key_fingerprint: Optional[str] = None,
+    stream_cut_detected: bool = False,
+    checkpoint_interval: int = 15,
+) -> dict[str, Any]:
+    """Cryptographically verify an isolated single source's independent sequence, hashes, links, and checkpoints."""
+    t0 = time.perf_counter()
+    verification_id = _next_verification_id()
+    verified_at = utc_now_iso()
+    total_records = len(source_records)
+
+    if total_records == 0 and not stream_cut_detected:
+        return {
+            "verification_id": verification_id,
+            "verified_at": verified_at,
+            "status": "EMPTY",
+            "is_valid": True,
+            "total_records": 0,
+            "valid_records": 0,
+            "compromised_records": 0,
+            "first_compromised_frame_id": None,
+            "genesis_hash": genesis_hash,
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "chain_consistent": True,
+            "signatures_valid": True,
+            "checkpoints_verified": 0,
+            "checkpoint_results": [],
+            "public_key_fingerprint": public_key_fingerprint,
+            "trust_note": f"No frames recorded yet for source '{source_id}'.",
+            "violations": [],
+        }
+
+    violations: list[dict[str, Any]] = []
+    compromised_positions: set[int] = set()
+    first_compromised_frame_id: Optional[int] = None
+
+    baseline_session = expected_session_id or str(source_records[0].get("session_id") or "")
+    seen_source_seqs: set[int] = set()
+
+    def _add_viol(pos: int, seq_idx: int, fid: int, vtype: str, msg: str, exp: Optional[str], act: Optional[str]) -> None:
+        nonlocal first_compromised_frame_id
+        violations.append(
+            _make_violation(
+                sequence_index=seq_idx,
+                frame_id=fid,
+                violation_type=vtype,
+                message=msg,
+                expected=exp,
+                actual=act,
+            )
+        )
+        compromised_positions.add(pos)
+        if first_compromised_frame_id is None and fid >= 1:
+            first_compromised_frame_id = fid
+
+    for idx, rec in enumerate(source_records):
+        fid = int(rec["frame_id"])
+        src_seq = int(rec.get("source_seq") or (idx + 1))
+        timestamp = str(rec.get("timestamp") or "")
+        stored_fhash = rec.get("frame_hash")
+        stored_dhash = rec.get("dhash")
+        src_prev = rec.get("source_previous_hash")
+        src_chain = rec.get("source_chain_hash")
+        rec_session = str(rec.get("session_id") or "")
+        rec_source_type = str(rec.get("source_type") or "")
+
+        if rec_source_type == "injected_fake":
+            _add_viol(
+                idx,
+                src_seq - 1,
+                fid,
+                "INSERTED_FAKE_FRAME",
+                f"Unauthorized injected fake frame #{fid} detected on source '{source_id}'.",
+                "TRUSTED_PRODUCER_FRAME",
+                "UNTRUSTED_INSERTED_FRAME",
+            )
+
+        if baseline_session and rec_session != baseline_session:
+            _add_viol(
+                idx, src_seq - 1, fid, "REPLAY_ATTACK_DETECTED",
+                f"Source '{source_id}' frame #{fid} carries unexpected session '{rec_session}' (expected '{baseline_session}').",
+                baseline_session, rec_session,
+            )
+
+        raw = frame_bytes_loader(fid)
+        if raw is None or len(raw) == 0:
+            _add_viol(
+                idx, src_seq - 1, fid, "MISSING_FRAME_BYTES",
+                f"Stored bytes missing for source '{source_id}' frame #{fid}.",
+                str(stored_fhash), "MISSING",
+            )
+        else:
+            recomp_hash = compute_frame_hash(raw)
+            if recomp_hash != stored_fhash:
+                dhash_note = ""
+                if stored_dhash is not None:
+                    actual_dhash = compute_dhash(raw)
+                    dist = dhash_hamming_distance(stored_dhash, actual_dhash)
+                    if dist is not None and dist > 0:
+                        dhash_note = f" (perceptual dHash drift: {dist}/64 bits)"
+                _add_viol(
+                    idx, src_seq - 1, fid, "FRAME_HASH_MISMATCH",
+                    f"Frame #{fid} pixel bytes do not match backend SHA-256 for source '{source_id}'{dhash_note}.",
+                    str(stored_fhash), recomp_hash,
+                )
+
+        if src_prev and src_chain and stored_dhash:
+            try:
+                recomp_src_chain = compute_fs1_chain_hash(
+                    prev_chain_hash=str(src_prev),
+                    frame_hash=str(stored_fhash),
+                    dhash=str(stored_dhash),
+                    seq=src_seq,
+                    timestamp=timestamp,
+                )
+                if recomp_src_chain != src_chain:
+                    _add_viol(
+                        idx, src_seq - 1, fid, "CHAIN_HASH_MISMATCH",
+                        f"Source chain hash mismatch at source '{source_id}' seq #{src_seq}.",
+                        recomp_src_chain, str(src_chain),
+                    )
+            except (ValueError, TypeError) as exc:
+                _add_viol(
+                    idx, src_seq - 1, fid, "CHAIN_HASH_MISMATCH",
+                    f"Invalid source chain payload at seq #{src_seq}: {exc}",
+                    "VALID_SOURCE_CHAIN", str(src_chain),
+                )
+
+        if idx == 0:
+            if src_prev != genesis_hash:
+                _add_viol(
+                    idx, src_seq - 1, fid, "INVALID_GENESIS_LINK",
+                    f"Source '{source_id}' first record does not link to GENESIS_HASH.",
+                    genesis_hash, str(src_prev),
+                )
+            if src_seq != 1:
+                _add_viol(
+                    idx, src_seq - 1, fid, "DELETED_RECORD",
+                    f"Source '{source_id}' starts at sequence #{src_seq} instead of #1.",
+                    "1", str(src_seq),
+                )
+        else:
+            prev = source_records[idx - 1]
+            prev_seq = int(prev.get("source_seq") or idx)
+            prev_chain = prev.get("source_chain_hash")
+            if src_seq in seen_source_seqs or src_seq <= prev_seq:
+                _add_viol(
+                    idx, src_seq - 1, fid, "REORDERED_RECORD",
+                    f"Source '{source_id}' out-of-order or duplicate sequence #{src_seq} after #{prev_seq}.",
+                    str(prev_seq + 1), str(src_seq),
+                )
+            elif src_seq > prev_seq + 1:
+                _add_viol(
+                    idx, src_seq - 1, fid, "DELETED_RECORD",
+                    f"Missing sequence number(s) between #{prev_seq} and #{src_seq} on source '{source_id}'.",
+                    str(prev_seq + 1), str(src_seq),
+                )
+            if src_prev != prev_chain:
+                _add_viol(
+                    idx, src_seq - 1, fid, "BROKEN_PREVIOUS_LINK",
+                    f"Broken per-source chain link on '{source_id}' at seq #{src_seq}.",
+                    str(prev_chain), str(src_prev),
+                )
+
+        seen_source_seqs.add(src_seq)
+
+    cp_results: list[dict[str, Any]] = []
+    all_sigs_valid = True
+    all_heads_consistent = True
+    if checkpoints:
+        cp_results, cp_violations, all_sigs_valid, all_heads_consistent = verify_checkpoints(
+            source_records,
+            checkpoints,
+            public_key_pem,
+            checkpoint_interval=checkpoint_interval,
+        )
+        pos_by_fid = {int(rec["frame_id"]): idx for idx, rec in enumerate(source_records)}
+        for cv in cp_violations:
+            fid_cv = int(cv["frame_id"])
+            pos_cv = pos_by_fid.get(fid_cv)
+            violations.append(
+                _make_violation(
+                    sequence_index=int(cv["sequence_index"]),
+                    frame_id=fid_cv,
+                    violation_type=str(cv["violation_type"]),
+                    message=str(cv["message"]),
+                    expected=cv.get("expected"),
+                    actual=cv.get("actual"),
+                )
+            )
+            if pos_cv is not None:
+                compromised_positions.add(pos_cv)
+            if first_compromised_frame_id is None and fid_cv >= 1:
+                first_compromised_frame_id = fid_cv
+
+    if stream_cut_detected:
+        last_fid = int(source_records[-1]["frame_id"]) if source_records else 1
+        last_seq = max(0, len(source_records) - 1)
+        pos_cut = len(source_records) - 1 if source_records else None
+        violations.append(
+            _make_violation(
+                sequence_index=last_seq,
+                frame_id=last_fid,
+                violation_type="STREAM_CUT_DETECTED",
+                message=(
+                    f"Stream interruption detected after source '{source_id}' frame #{last_fid}: "
+                    "producer heartbeat timed out without a signed stop signal."
+                ),
+                expected="ACTIVE_HEARTBEAT",
+                actual="HEARTBEAT_TIMEOUT_STREAM_CUT",
+            )
+        )
+        if pos_cut is not None:
+            compromised_positions.add(pos_cut)
+        if first_compromised_frame_id is None:
+            first_compromised_frame_id = last_fid
+
+    compromised_records = len(compromised_positions)
+    valid_records = max(0, total_records - compromised_records)
+    is_valid = len(violations) == 0
+    return {
+        "verification_id": verification_id,
+        "verified_at": verified_at,
+        "status": "INTACT" if is_valid else "COMPROMISED",
+        "is_valid": is_valid,
+        "total_records": total_records,
+        "valid_records": valid_records,
+        "compromised_records": compromised_records,
+        "first_compromised_frame_id": first_compromised_frame_id,
+        "genesis_hash": genesis_hash,
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "chain_consistent": is_valid and all_heads_consistent,
+        "signatures_valid": all_sigs_valid,
+        "checkpoints_verified": len(cp_results),
+        "checkpoint_results": cp_results,
+        "public_key_fingerprint": public_key_fingerprint,
+        "trust_note": (
+            f"Isolated per-source verification completed for '{source_id}' across {total_records} frame(s)."
+        ),
+        "violations": violations,
+    }
+
+
 __all__ = [
     "GENESIS_HASH",
     "VIOLATION_TYPES",
@@ -615,5 +876,6 @@ __all__ = [
     "compute_frame_hash",
     "compute_fs1_chain_hash",
     "verify_chain",
+    "verify_source_chain",
     "verify_checkpoints",
 ]

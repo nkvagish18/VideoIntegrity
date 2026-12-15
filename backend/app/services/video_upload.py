@@ -47,8 +47,16 @@ def make_thumbnail_bytes(
     max_width: int = THUMB_MAX_WIDTH,
     quality: int = THUMB_JPEG_QUALITY,
 ) -> Optional[bytes]:
-    """Generate a lightweight JPEG thumbnail from an already-decoded OpenCV BGR frame."""
-    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+    """Generate a lightweight JPEG thumbnail from an OpenCV BGR frame or encoded bytes."""
+    if frame_bgr is None:
+        return None
+    if isinstance(frame_bgr, (bytes, bytearray, memoryview)):
+        arr = np.frombuffer(bytes(frame_bgr), dtype=np.uint8)
+        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR) if arr.size > 0 else None
+        if decoded is None or getattr(decoded, "size", 0) == 0:
+            return None
+        frame_bgr = decoded
+    if getattr(frame_bgr, "size", 0) == 0:
         return None
     h, w = frame_bgr.shape[:2]
     if w > max_width and w > 0:
@@ -86,19 +94,29 @@ def _human_reason(violation_type: str) -> str:
 
 def _build_stages(active_stage: str, *, completed: bool = False) -> list[dict[str, str]]:
     ordered = [
-        ("uploaded", "Video uploaded"),
-        ("metadata", "Video metadata extracted"),
-        ("extracting", "Frames being extracted"),
-        ("hashing", "SHA-256 hashes generated"),
-        ("chain", "Hash chain constructed or checked"),
-        ("completed", "Verification completed"),
+        ("upload", "Upload"),
+        ("decode", "Decode"),
+        ("extract", "Extract"),
+        ("hash", "Hash"),
+        ("chain", "Chain"),
+        ("verify", "Verify"),
+        ("complete", "Complete"),
     ]
+    # Backward compatibility alias map
+    alias_map = {
+        "uploaded": "upload",
+        "metadata": "decode",
+        "extracting": "extract",
+        "hashing": "hash",
+        "completed": "complete",
+    }
+    normalized = alias_map.get(active_stage, active_stage)
     reached = False
     result: list[dict[str, str]] = []
     for key, label in ordered:
         if completed:
             st = "done"
-        elif key == active_stage:
+        elif key == normalized:
             st = "active"
             reached = True
         elif not reached:
@@ -248,12 +266,12 @@ class VideoUploadManager:
                 "session_id": session_id,
                 "mode": mode,
                 "status": "RUNNING",
-                "stage": "metadata",
-                "stages": _build_stages("metadata"),
-                "message": "Video metadata verified. Starting frame extraction...",
+                "stage": "decode",
+                "stages": _build_stages("decode"),
+                "message": "Decoding container and initializing OpenCV stream...",
                 "extracted_frames": 0,
                 "target_frames": int(max_frames),
-                "percent": 0.0,
+                "percent": 5.0,
                 "checkpoints_created": 0,
                 "result": None,
                 "error": None,
@@ -311,8 +329,8 @@ class VideoUploadManager:
                     "job_id": None,
                     "upload_id": upload_id,
                     "status": "IDLE",
-                    "stage": "uploaded",
-                    "stages": _build_stages("uploaded"),
+                    "stage": "upload",
+                    "stages": _build_stages("upload"),
                     "message": "Ready to analyze",
                     "extracted_frames": 0,
                     "target_frames": 0,
@@ -337,8 +355,8 @@ class VideoUploadManager:
                 "filename": hist["filename"],
                 "mode": hist["mode"],
                 "status": "COMPLETED",
-                "stage": "completed",
-                "stages": _build_stages("completed", completed=True),
+                "stage": "complete",
+                "stages": _build_stages("complete", completed=True),
                 "message": "Verification completed",
                 "extracted_frames": hist["total_frames"],
                 "target_frames": hist["total_frames"],
@@ -367,6 +385,7 @@ class VideoUploadManager:
             job.update(updates)
             snapshot = dict(job)
         self._ws.broadcast_threadsafe("upload_progress", snapshot)
+        self._ws.broadcast_threadsafe("processing_progress", snapshot)
         return snapshot
 
     def _sample_video_once(
@@ -418,7 +437,10 @@ class VideoUploadManager:
 
                 extracted += 1
                 frame_bytes = buf.tobytes()
-                on_frame(extracted, estimated_target, frame, frame_bytes)
+                pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+                if pos_ms <= 0.0 and raw_index > 1:
+                    pos_ms = ((raw_index - 1) / max(src_fps, 1.0)) * 1000.0
+                on_frame(extracted, estimated_target, frame, frame_bytes, round(pos_ms, 2))
         finally:
             cap.release()
         return extracted
@@ -491,9 +513,10 @@ class VideoUploadManager:
 
                 self._emit_job_progress(
                     upload_id,
-                    stage="extracting",
-                    stages=_build_stages("extracting"),
-                    message="Extracting frames and generating SHA-256 fingerprints...",
+                    stage="decode",
+                    stages=_build_stages("decode"),
+                    percent=10.0,
+                    message="Decoding video container and reading stream properties...",
                 )
 
                 pending_batch: list[tuple[bytes, str, Optional[bytes]]] = []
@@ -519,26 +542,31 @@ class VideoUploadManager:
                         checkpoints_created += 1
                         self._ws.broadcast_threadsafe("checkpoint_signed", cp)
                     self._ws.broadcast_threadsafe("integrity_update", summary)
-                    pct = round(min(92.0, (cur_extracted / max(1, est_target)) * 92.0), 1)
+                    pct = round(min(80.0, 15.0 + (cur_extracted / max(1, est_target)) * 65.0), 1)
+                    cur_stage = "hash" if cur_extracted >= est_target else "extract"
                     self._emit_job_progress(
                         upload_id,
-                        stage="hashing" if cur_extracted >= est_target else "extracting",
-                        stages=_build_stages("hashing" if cur_extracted >= est_target else "extracting"),
+                        stage=cur_stage,
+                        stages=_build_stages(cur_stage),
                         extracted_frames=cur_extracted,
                         target_frames=est_target,
                         checkpoints_created=checkpoints_created,
                         percent=pct,
-                        message=f"Extracting frame {cur_extracted} of {est_target} — {int(round(pct))}%",
+                        message=f"Extracting & hashing frame {cur_extracted} of {est_target} — {int(round(pct))}%",
                     )
 
                 def _on_baseline_frame(
-                    idx: int, est_target: int, frame_bgr: Any, frame_bytes: bytes
+                    idx: int,
+                    est_target: int,
+                    frame_bgr: Any,
+                    frame_bytes: bytes,
+                    media_ts_ms: float = 0.0,
                 ) -> None:
                     nonlocal last_thumb, total_extracted
                     total_extracted = idx
                     thumb = make_thumbnail_bytes(frame_bgr)
                     last_thumb = thumb or frame_bytes
-                    pending_batch.append((frame_bytes, utc_now_iso(), thumb))
+                    pending_batch.append((frame_bytes, utc_now_iso(), thumb, media_ts_ms))
                     if len(pending_batch) >= BATCH_WRITE_SIZE or idx == 1 or idx >= est_target:
                         _flush_batch(idx, est_target)
 
@@ -566,11 +594,21 @@ class VideoUploadManager:
 
                 self._db.update_uploaded_video_session(upload_id, session_id)
 
-                # Stage: Verify newly constructed chain & checkpoints
+                # Stage: Chain construction
                 self._emit_job_progress(
                     upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
+                    percent=88.0,
+                    target_frames=extracted,
+                    message="Constructing FS1-LINK hash chain & signing Ed25519 checkpoints...",
+                )
+
+                # Stage: Verification
+                self._emit_job_progress(
+                    upload_id,
+                    stage="verify",
+                    stages=_build_stages("verify"),
                     percent=95.0,
                     target_frames=extracted,
                     message="Verifying constructed SHA-256 hash chain & Ed25519 checkpoints...",
@@ -579,13 +617,28 @@ class VideoUploadManager:
                 records = self._db.get_production_records()
                 checkpoints = self._db.get_production_checkpoints()
                 pub_id = self._signer.get_public_identity()
+                upload_recs = [r for r in records if r.get("session_id") == session_id]
+                upload_device_id = (
+                    str(upload_recs[0]["device_id"])
+                    if upload_recs and upload_recs[0].get("device_id")
+                    else None
+                )
+                upload_fids = {int(r["frame_id"]) for r in upload_recs}
+                session_cps = [
+                    cp
+                    for cp in checkpoints
+                    if str(cp.get("session_id") or "") == session_id
+                    or int(cp.get("end_frame_id", -1)) in upload_fids
+                ]
                 report = verify_chain(
                     records,
                     self._db.read_production_frame_bytes,
-                    checkpoints=checkpoints,
+                    device_id=upload_device_id,
+                    checkpoints=session_cps,
                     public_key_pem=pub_id["public_key_pem"],
                     public_key_fingerprint=pub_id["public_key_fingerprint"],
                     expected_session_id=session_id,
+                    expected_sessions_by_device=self._db.get_device_sessions_map(),
                     checkpoint_interval=CHECKPOINT_INTERVAL,
                 )
 
@@ -600,7 +653,7 @@ class VideoUploadManager:
                         "max_frames": max_frames,
                         "jpeg_quality": jpeg_quality,
                         "total_frames": extracted,
-                        "checkpoints_count": len(checkpoints),
+                        "checkpoints_count": len(session_cps),
                         "chain_head": last_record["chain_hash"] if last_record else None,
                         "created_at": utc_now_iso(),
                     }
@@ -617,7 +670,7 @@ class VideoUploadManager:
                     "headline": "INTEGRITY VERIFIED — New FrameSeal Baseline Created",
                     "summary": (
                         f"Sealed {extracted} frame(s) into a new trusted FrameSeal reference "
-                        f"with {len(checkpoints)} Ed25519 signed checkpoint(s). All frames passed cryptographic verification."
+                        f"with {len(session_cps)} Ed25519 signed checkpoint(s). All frames passed cryptographic verification."
                     ),
                     "verified_frames": report["valid_records"],
                     "total_frames": report["total_records"],
@@ -625,8 +678,8 @@ class VideoUploadManager:
                     "verification_percent": 100.0 if report["total_records"] > 0 else 0.0,
                     "reference_id": ref_record["reference_id"],
                     "first_affected_frame": None,
-                    "reason": None,
-                    "affected_timestamp": None,
+                    "reason": "None — All frames verified intact",
+                    "affected_timestamp": utc_now_iso(),
                     "checkpoints_verified": report["checkpoints_verified"],
                     "signatures_valid": report["signatures_valid"],
                     "duration_ms": duration_ms,
@@ -667,8 +720,8 @@ class VideoUploadManager:
                 self._emit_job_progress(
                     upload_id,
                     status="COMPLETED",
-                    stage="completed",
-                    stages=_build_stages("completed", completed=True),
+                    stage="complete",
+                    stages=_build_stages("complete", completed=True),
                     extracted_frames=extracted,
                     target_frames=extracted,
                     checkpoints_created=len(checkpoints),
@@ -685,16 +738,21 @@ class VideoUploadManager:
             if mode == AnalyzeVideoMode.INSPECT_UNREFERENCED.value:
                 self._emit_job_progress(
                     upload_id,
-                    stage="extracting",
-                    stages=_build_stages("extracting"),
-                    message="Sampling video frames for unreferenced inspection...",
+                    stage="decode",
+                    stages=_build_stages("decode"),
+                    percent=10.0,
+                    message="Decoding video container with OpenCV for inspection...",
                 )
                 sampled_hashes: list[str] = []
                 sampled_dhashes: list[tuple[int, str]] = []
                 sharp_jumps: list[dict[str, Any]] = []
 
                 def _on_inspect_frame(
-                    idx: int, est_target: int, _frame_bgr: Any, frame_bytes: bytes
+                    idx: int,
+                    est_target: int,
+                    _frame_bgr: Any,
+                    frame_bytes: bytes,
+                    _media_ts_ms: float = 0.0,
                 ) -> None:
                     fhash = compute_frame_hash(frame_bytes)
                     dh = compute_dhash(frame_bytes)
@@ -712,15 +770,16 @@ class VideoUploadManager:
                             )
                     sampled_dhashes.append((idx, dh))
                     if idx == 1 or idx % 4 == 0 or idx >= est_target:
-                        pct = round(min(92.0, (idx / max(1, est_target)) * 92.0), 1)
+                        pct = round(min(80.0, 15.0 + (idx / max(1, est_target)) * 65.0), 1)
+                        cur_stage = "hash" if idx >= est_target else "extract"
                         self._emit_job_progress(
                             upload_id,
-                            stage="hashing" if idx >= est_target else "extracting",
-                            stages=_build_stages("hashing" if idx >= est_target else "extracting"),
+                            stage=cur_stage,
+                            stages=_build_stages(cur_stage),
                             extracted_frames=idx,
                             target_frames=est_target,
                             percent=pct,
-                            message=f"Extracting frame {idx} of {est_target} — {int(round(pct))}%",
+                            message=f"Extracting & hashing frame {idx} of {est_target} — {int(round(pct))}%",
                         )
 
                 sampled_count = self._sample_video_once(
@@ -742,6 +801,24 @@ class VideoUploadManager:
                     )
                     return
 
+                # Stage: Chain checking
+                self._emit_job_progress(
+                    upload_id,
+                    stage="chain",
+                    stages=_build_stages("chain"),
+                    percent=88.0,
+                    message="Analyzing visual continuity and sequence transitions...",
+                )
+
+                # Stage: Verification
+                self._emit_job_progress(
+                    upload_id,
+                    stage="verify",
+                    stages=_build_stages("verify"),
+                    percent=95.0,
+                    message="Checking trusted vault registry for matching reference manifest...",
+                )
+
                 duration_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
                 result_card = {
                     "job_id": job_id,
@@ -762,8 +839,8 @@ class VideoUploadManager:
                     "verification_percent": 0.0,
                     "reference_id": None,
                     "first_affected_frame": None,
-                    "reason": "No trusted reference exists for this video",
-                    "affected_timestamp": None,
+                    "reason": "No trusted FrameSeal reference exists for this video",
+                    "affected_timestamp": utc_now_iso(),
                     "checkpoints_verified": 0,
                     "signatures_valid": False,
                     "duration_ms": duration_ms,
@@ -802,8 +879,8 @@ class VideoUploadManager:
                 self._emit_job_progress(
                     upload_id,
                     status="COMPLETED",
-                    stage="completed",
-                    stages=_build_stages("completed", completed=True),
+                    stage="complete",
+                    stages=_build_stages("complete", completed=True),
                     extracted_frames=sampled_count,
                     target_frames=sampled_count,
                     percent=100.0,
@@ -909,28 +986,33 @@ class VideoUploadManager:
             if is_different_upload and prod_records:
                 self._emit_job_progress(
                     upload_id,
-                    stage="extracting",
-                    stages=_build_stages("extracting"),
-                    target_frames=len(prod_records),
-                    message=f"Extracting candidate video frames to compare against reference {ref_id}...",
+                    stage="decode",
+                    stages=_build_stages("decode"),
+                    percent=10.0,
+                    message=f"Opening candidate video container...",
                 )
                 candidate_frames: list[tuple[int, bytes, str]] = []
 
                 def _on_verify_frame(
-                    idx: int, est_target: int, _frame_bgr: Any, frame_bytes: bytes
+                    idx: int,
+                    est_target: int,
+                    _frame_bgr: Any,
+                    frame_bytes: bytes,
+                    _media_ts_ms: float = 0.0,
                 ) -> None:
                     fhash = compute_frame_hash(frame_bytes)
                     candidate_frames.append((idx, frame_bytes, fhash))
                     if idx == 1 or idx % 4 == 0 or idx >= est_target:
-                        pct = round(min(85.0, (idx / max(1, est_target)) * 85.0), 1)
+                        pct = round(min(80.0, 15.0 + (idx / max(1, est_target)) * 65.0), 1)
+                        cur_stage = "hash" if idx >= est_target else "extract"
                         self._emit_job_progress(
                             upload_id,
-                            stage="hashing" if idx >= est_target else "extracting",
-                            stages=_build_stages("hashing" if idx >= est_target else "extracting"),
+                            stage=cur_stage,
+                            stages=_build_stages(cur_stage),
                             extracted_frames=idx,
                             target_frames=est_target,
                             percent=pct,
-                            message=f"Extracting frame {idx} of {est_target} — {int(round(pct))}%",
+                            message=f"Extracting & hashing candidate frame {idx} of {est_target} — {int(round(pct))}%",
                         )
 
                 self._sample_video_once(
@@ -956,8 +1038,15 @@ class VideoUploadManager:
                     upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
-                    percent=92.0,
-                    message="Comparing frame hashes against trusted reference & verifying Ed25519 checkpoints...",
+                    percent=88.0,
+                    message="Validating sequence indices and link continuity...",
+                )
+                self._emit_job_progress(
+                    upload_id,
+                    stage="verify",
+                    stages=_build_stages("verify"),
+                    percent=95.0,
+                    message="Comparing frame hashes against reference & checking Ed25519 signatures...",
                 )
 
                 ref_hash_to_fid = {r["frame_hash"]: int(r["frame_id"]) for r in prod_records}
@@ -1015,14 +1104,30 @@ class VideoUploadManager:
                             }
                         )
 
-                # Also verify the trusted reference's own Ed25519 checkpoints
+                # Also verify the trusted reference's own Ed25519 checkpoints against full production chain context
+                all_prod_records = self._db.get_production_records()
+                all_prod_cps = self._db.get_production_checkpoints()
+                ref_fids = {int(r["frame_id"]) for r in prod_records}
+                ref_device_id = (
+                    str(prod_records[0]["device_id"])
+                    if prod_records and prod_records[0].get("device_id")
+                    else None
+                )
+                ref_cps = [
+                    cp
+                    for cp in all_prod_cps
+                    if str(cp.get("session_id") or "") == ref_session
+                    or int(cp.get("end_frame_id", -1)) in ref_fids
+                ]
                 ref_report = verify_chain(
-                    prod_records,
+                    all_prod_records,
                     self._db.read_production_frame_bytes,
-                    checkpoints=self._db.get_production_checkpoints(),
+                    device_id=ref_device_id,
+                    checkpoints=ref_cps,
                     public_key_pem=pub_id["public_key_pem"],
                     public_key_fingerprint=pub_id["public_key_fingerprint"],
                     expected_session_id=ref_session,
+                    expected_sessions_by_device=self._db.get_device_sessions_map(),
                     checkpoint_interval=CHECKPOINT_INTERVAL,
                 )
                 if not ref_report["is_valid"]:
@@ -1042,20 +1147,65 @@ class VideoUploadManager:
                 # Re-verify the stored/active chain for this reference directly using original/overlay bytes
                 self._emit_job_progress(
                     upload_id,
+                    stage="decode",
+                    stages=_build_stages("decode"),
+                    percent=20.0,
+                    message="Reading stored original frame records...",
+                )
+                self._emit_job_progress(
+                    upload_id,
+                    stage="extract",
+                    stages=_build_stages("extract"),
+                    percent=40.0,
+                    message="Loading original frame bytes...",
+                )
+                self._emit_job_progress(
+                    upload_id,
+                    stage="hash",
+                    stages=_build_stages("hash"),
+                    percent=60.0,
+                    message="Recomputing SHA-256 frame hashes...",
+                )
+                self._emit_job_progress(
+                    upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
                     extracted_frames=len(active_records),
                     target_frames=len(active_records),
                     percent=80.0,
-                    message="Recomputing SHA-256 hashes, checking FS1-LINK chain, and verifying Ed25519 checkpoints...",
+                    message="Validating FS1-LINK hash chain linkage...",
                 )
+                self._emit_job_progress(
+                    upload_id,
+                    stage="verify",
+                    stages=_build_stages("verify"),
+                    extracted_frames=len(active_records),
+                    target_frames=len(active_records),
+                    percent=95.0,
+                    message="Verifying Ed25519 checkpoints and public key signatures...",
+                )
+                all_active_records = self._db.get_all_records()
+                act_device_id = (
+                    str(active_records[0]["device_id"])
+                    if active_records and active_records[0].get("device_id")
+                    else None
+                )
+                act_fids = {int(r["frame_id"]) for r in active_records}
+                act_cps = [
+                    cp
+                    for cp in self._db.get_checkpoints()
+                    if str(cp.get("session_id") or "") == ref_session
+                    or int(cp.get("end_frame_id", -1)) in act_fids
+                ]
                 ref_report = verify_chain(
-                    active_records,
+                    all_active_records,
                     self._db.read_frame_bytes,
-                    checkpoints=checkpoints,
+                    device_id=act_device_id,
+                    checkpoints=act_cps,
                     public_key_pem=pub_id["public_key_pem"],
                     public_key_fingerprint=pub_id["public_key_fingerprint"],
                     expected_session_id=ref_session,
+                    expected_sessions_by_device=self._db.get_device_sessions_map(),
                     stream_cut_detected=self._db.is_stream_cut_simulated(),
                     checkpoint_interval=CHECKPOINT_INTERVAL,
                 )
@@ -1096,8 +1246,8 @@ class VideoUploadManager:
                     "verification_percent": 100.0 if compared_total > 0 else 0.0,
                     "reference_id": ref_id,
                     "first_affected_frame": None,
-                    "reason": None,
-                    "affected_timestamp": None,
+                    "reason": "None — All frames verified intact",
+                    "affected_timestamp": utc_now_iso(),
                     "checkpoints_verified": checkpoints_verified,
                     "signatures_valid": signatures_valid,
                     "duration_ms": duration_ms,
@@ -1219,8 +1369,8 @@ class VideoUploadManager:
             self._emit_job_progress(
                 upload_id,
                 status="COMPLETED",
-                stage="completed",
-                stages=_build_stages("completed", completed=True),
+                stage="complete",
+                stages=_build_stages("complete", completed=True),
                 extracted_frames=compared_total,
                 target_frames=compared_total,
                 percent=100.0,
@@ -1315,7 +1465,13 @@ class VideoUploadManager:
         sharp_jumps: list[dict[str, Any]] = []
         dummy_cancel = threading.Event()
 
-        def _on_frame(idx: int, _est: int, _bgr: Any, frame_bytes: bytes) -> None:
+        def _on_frame(
+            idx: int,
+            _est: int,
+            _bgr: Any,
+            frame_bytes: bytes,
+            _media_ts_ms: float = 0.0,
+        ) -> None:
             dh = compute_dhash(frame_bytes)
             if sampled_dhashes:
                 prev_idx, prev_dh = sampled_dhashes[-1]

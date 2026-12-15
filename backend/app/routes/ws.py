@@ -2,15 +2,35 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from typing import Optional
+
+from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+
+from app.security.auth import Role, resolve_ws_principal
 
 router = APIRouter(tags=["websocket"])
 
 
 @router.websocket("/ws/live")
-async def websocket_live(websocket: WebSocket) -> None:
+async def websocket_live(
+    websocket: WebSocket,
+    ticket: Optional[str] = Query(default=None),
+) -> None:
     ctx = websocket.app.state.ctx
-    await ctx.ws.connect(websocket)
+    principal = resolve_ws_principal(websocket, ticket=ticket)
+    if principal.role not in (Role.HOST, Role.OBSERVER):
+        await websocket.close(
+            code=4003,
+            reason=(principal.auth_error_message or "Unauthorized WebSocket subscription")[:120],
+        )
+        return
+
+    await ctx.ws.connect(
+        websocket,
+        role=principal.role.value,
+        actor_id=principal.actor_id,
+        session_id=principal.session_id,
+    )
 
     try:
         # Hydrate newly connected client immediately per API_CONTRACT.md Section 6

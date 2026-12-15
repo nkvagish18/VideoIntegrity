@@ -18,7 +18,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.config import CORS_ORIGINS, DB_PATH, KEYS_DIR, UPLOADS_DIR
 from app.database.db import IntegrityDatabase
 from app.models.schemas import APIError
-from app.routes import chain, checkpoints, forensics, stream, tamper, upload, verify, ws
+from app.routes import (
+    auth,
+    chain,
+    checkpoints,
+    devices,
+    forensics,
+    signaling,
+    sources,
+    stream,
+    tamper,
+    upload,
+    verify,
+    ws,
+)
 from app.security.signing import ProducerSigner
 from app.services import security_integration
 from app.services.video_capture import VideoCaptureManager
@@ -94,9 +107,61 @@ def create_app(
             summary["checkpoints_count"],
             pub_fp[:16],
         )
+        reaper_stop = asyncio.Event()
+
+        async def _session_reaper_loop() -> None:
+            while not reaper_stop.is_set():
+                try:
+                    await asyncio.wait_for(reaper_stop.wait(), timeout=15.0)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    cleanup = ctx.db.cleanup_sessions(purge_disconnected=False)
+                    for item in cleanup.get("marked_disconnected", []):
+                        await signaling.close_channel(
+                            item.get("channel_id"),
+                            reason=f"Session {item.get('reason')}",
+                        )
+                        if item.get("reason") == "heartbeat_timeout":
+                            await ctx.ws.broadcast(
+                                "stream_interrupted",
+                                {
+                                    "device_id": item.get("device_id"),
+                                    "source_id": item.get("device_id"),
+                                    "reason": "Mobile camera heartbeat timeout",
+                                },
+                            )
+                            await ctx.ws.broadcast(
+                                "device_disconnected",
+                                {
+                                    "device_id": item.get("device_id"),
+                                    "source_id": item.get("device_id"),
+                                    "status": "disconnected",
+                                    "reason": "heartbeat_timeout",
+                                    "purged": False,
+                                },
+                            )
+                    if (
+                        cleanup.get("expired_tokens")
+                        or cleanup.get("marked_reconnecting")
+                        or cleanup.get("marked_disconnected")
+                    ):
+                        await ctx.ws.broadcast("devices_cleaned", cleanup)
+                        await ctx.ws.broadcast("integrity_update", ctx.capture.get_integrity_dict())
+                except Exception as exc:
+                    logger.debug("Session reaper sweep warning: %s", exc)
+
+        reaper_task = asyncio.create_task(_session_reaper_loop())
         try:
             yield
         finally:
+            reaper_stop.set()
+            reaper_task.cancel()
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
             ctx.capture.stop(allow_idle=True)
             logger.info("FrameSeal backend shut down cleanly.")
 
@@ -180,6 +245,7 @@ def create_app(
         )
 
     @fastapi_app.get("/health", tags=["health"])
+    @fastapi_app.get("/api/health", tags=["health"])
     async def health_check(request: Request) -> dict[str, object]:
         ctx = request.app.state.ctx
         pub_id = ctx.signer.get_public_identity()
@@ -194,6 +260,7 @@ def create_app(
             "tamper_module_loaded": security_integration.is_tamper_available(),
         }
 
+    fastapi_app.include_router(auth.router)
     fastapi_app.include_router(stream.router)
     fastapi_app.include_router(chain.router)
     fastapi_app.include_router(verify.router)
@@ -201,6 +268,9 @@ def create_app(
     fastapi_app.include_router(checkpoints.router)
     fastapi_app.include_router(upload.router)
     fastapi_app.include_router(forensics.router)
+    fastapi_app.include_router(devices.router)
+    fastapi_app.include_router(sources.router)
+    fastapi_app.include_router(signaling.router)
     fastapi_app.include_router(ws.router)
 
     return fastapi_app

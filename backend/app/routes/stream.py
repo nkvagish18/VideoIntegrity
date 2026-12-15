@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Depends, Request
 
 from app.models.schemas import (
     StreamStartRequest,
@@ -10,6 +10,7 @@ from app.models.schemas import (
     StreamStatusResponse,
     StreamStopResponse,
 )
+from app.security.auth import AuthPrincipal, require_host, require_observer_or_host
 
 router = APIRouter(prefix="/api/stream", tags=["stream"])
 
@@ -18,6 +19,7 @@ router = APIRouter(prefix="/api/stream", tags=["stream"])
 async def start_stream(
     request: Request,
     payload: StreamStartRequest = Body(default_factory=StreamStartRequest),
+    _principal: AuthPrincipal = Depends(require_host),
 ) -> StreamStartResponse:
     ctx = request.app.state.ctx
     result = ctx.capture.start(
@@ -32,13 +34,19 @@ async def start_stream(
 
 
 @router.post("/stop", response_model=StreamStopResponse)
-async def stop_stream(request: Request) -> StreamStopResponse:
+async def stop_stream(
+    request: Request,
+    _principal: AuthPrincipal = Depends(require_host),
+) -> StreamStopResponse:
     ctx = request.app.state.ctx
     result = ctx.capture.stop(allow_idle=False)
     return StreamStopResponse(**result)
 
 
 @router.get("/status", response_model=StreamStatusResponse)
-async def get_stream_status(request: Request) -> StreamStatusResponse:
+async def get_stream_status(
+    request: Request,
+    _principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> StreamStatusResponse:
     ctx = request.app.state.ctx
     return StreamStatusResponse(**ctx.capture.get_status_dict())

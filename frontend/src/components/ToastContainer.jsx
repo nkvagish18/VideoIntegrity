@@ -16,9 +16,10 @@ export function ToastContainer({ toasts, onDismiss }) {
         return (
           <div
             key={t.id}
-            className={`pointer-events-auto animate-fs-fade p-3.5 text-xs font-mono flex items-start gap-2.5 shadow-xl ${
+            className={`pointer-events-auto animate-fs-fade p-3.5 text-xs font-mono flex items-start gap-2.5 ${
               isDanger ? 'fs-alert-danger' : isSuccess ? 'fs-alert-success' : 'fs-alert-info'
             }`}
+            style={{ boxShadow: 'var(--fs-shadow-elevated)' }}
           >
             <Icon className="w-4 h-4 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0">
@@ -26,8 +27,9 @@ export function ToastContainer({ toasts, onDismiss }) {
               <div className="opacity-90 break-words">{t.message}</div>
             </div>
             <button
+              type="button"
               onClick={() => onDismiss(t.id)}
-              className="opacity-60 hover:opacity-100 p-0.5"
+              className="opacity-70 hover:opacity-100 p-0.5 shrink-0"
               aria-label="Dismiss notification"
             >
               <X className="w-3.5 h-3.5" />

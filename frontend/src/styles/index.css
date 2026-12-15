@@ -3,58 +3,148 @@
 @tailwind utilities;
 
 /* ==========================================================================
-   FRAMESEAL DESIGN SYSTEM — CENTRALIZED SEMANTIC TOKENS (LIGHT & DARK)
+   FRAMESEAL 2.0 DESIGN SYSTEM — CENTRALIZED SEMANTIC TOKENS (LIGHT & DARK)
+   Obsidian Command Centre palette calibrated for digital forensics & surveillance
    ========================================================================== */
 :root {
-  --fs-bg: #f4f7fb;
-  --fs-bg-alt: #eaf0f8;
-  --fs-surface: #ffffff;
-  --fs-surface-2: #eef3f9;
-  --fs-surface-hover: #e4ecf6;
-  --fs-border: #d9e2ef;
-  --fs-border-strong: #bfcce0;
-  --fs-text: #0f172a;
-  --fs-text-muted: #475569;
-  --fs-text-subtle: #64748b;
-  --fs-accent: #0284c7;
-  --fs-accent-2: #0d9488;
-  --fs-accent-soft: rgba(2, 132, 199, 0.1);
-  --fs-glass-bg: rgba(255, 255, 255, 0.84);
-  --fs-glass-border: rgba(2, 132, 199, 0.22);
-  --fs-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px -12px rgba(15, 23, 42, 0.08);
-  --fs-shadow-elevated: 0 16px 40px -16px rgba(15, 23, 42, 0.16);
-  --fs-grid-line: rgba(2, 132, 199, 0.07);
-  --fs-hero-glow-1: rgba(14, 165, 233, 0.16);
-  --fs-hero-glow-2: rgba(124, 58, 237, 0.12);
-  --fs-shield-top: rgba(14, 165, 233, 0.14);
+  /* Light Theme Foundation */
+  --fs-bg: #F6F8FC;
+  --fs-bg-alt: #ECF0F7;
+  --fs-surface: #FFFFFF;
+  --fs-surface-2: #F1F4F9;
+  --fs-surface-hover: #E6ECF6;
+
+  /* Typography Ink */
+  --fs-text: #0D131F;
+  --fs-text-muted: #4A5568;
+  --fs-text-subtle: #64748B;
+
+  /* Forensic Accent Palette */
+  --fs-blue: #2879D8;
+  --fs-cyan: #087F91;
+  --fs-amber: #A96512;
+  --fs-red: #D9364A;
+  --fs-green: #16875C;
+
+  /* Legacy Accent Aliases (Preserved for existing modules) */
+  --fs-accent: var(--fs-cyan);
+  --fs-accent-2: var(--fs-blue);
+  --fs-accent-soft: rgba(40, 121, 216, 0.1);
+
+  /* Borders, Rings & Elevation */
+  --fs-border: #D9E2EF;
+  --fs-border-strong: #B9C7DC;
+  --fs-card-hover-border: rgba(40, 121, 216, 0.42);
+  --fs-focus-ring: 0 0 0 3px rgba(40, 121, 216, 0.28);
+  --fs-shadow-card: 0 1px 2px rgba(13, 19, 31, 0.05), 0 10px 28px -16px rgba(13, 19, 31, 0.12);
+  --fs-shadow-elevated: 0 18px 44px -18px rgba(13, 19, 31, 0.18);
+
+  /* Controlled Glows */
+  --fs-glow-blue: 0 0 0 1px rgba(40, 121, 216, 0.22), 0 12px 32px -12px rgba(40, 121, 216, 0.22);
+  --fs-glow-cyan: 0 0 0 1px rgba(8, 127, 145, 0.22), 0 12px 32px -12px rgba(8, 127, 145, 0.22);
+  --fs-glow-amber: 0 0 0 1px rgba(169, 101, 18, 0.22), 0 12px 28px -12px rgba(169, 101, 18, 0.18);
+  --fs-glow-red: 0 0 0 1px rgba(217, 54, 74, 0.25), 0 12px 32px -12px rgba(217, 54, 74, 0.24);
+  --fs-glow-green: 0 0 0 1px rgba(22, 135, 92, 0.24), 0 12px 28px -12px rgba(22, 135, 92, 0.2);
+
+  /* Semantic Status Surfaces */
+  --fs-success-bg: rgba(22, 135, 92, 0.08);
+  --fs-success-border: rgba(22, 135, 92, 0.28);
+  --fs-success-text: #116645;
+  --fs-warning-bg: rgba(169, 101, 18, 0.09);
+  --fs-warning-border: rgba(169, 101, 18, 0.3);
+  --fs-warning-text: #854E0B;
+  --fs-error-bg: rgba(217, 54, 74, 0.08);
+  --fs-error-border: rgba(217, 54, 74, 0.32);
+  --fs-error-text: #A82334;
+  --fs-info-bg: rgba(40, 121, 216, 0.08);
+  --fs-info-border: rgba(40, 121, 216, 0.28);
+  --fs-info-text: #1C5CA8;
+
+  /* Glass, Grid & Cinematic Layering */
+  --fs-glass-bg: rgba(255, 255, 255, 0.86);
+  --fs-glass-border: rgba(40, 121, 216, 0.18);
+  --fs-grid-line: rgba(40, 121, 216, 0.065);
+  --fs-overlay-gradient: linear-gradient(180deg, rgba(246, 248, 252, 0.05) 0%, rgba(236, 240, 247, 0.88) 100%);
+  --fs-hero-vignette: radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0) 35%, rgba(225, 232, 244, 0.65) 100%);
+  --fs-hero-glow-1: rgba(40, 121, 216, 0.14);
+  --fs-hero-glow-2: rgba(8, 127, 145, 0.12);
+  --fs-shield-top: rgba(40, 121, 216, 0.14);
   --fs-shield-mid: rgba(255, 255, 255, 0.94);
-  --fs-shield-bot: rgba(124, 58, 237, 0.12);
+  --fs-shield-bot: rgba(8, 127, 145, 0.12);
+
+  /* Fluid Responsive Typography Scale (safe down to 320px viewports) */
+  --fs-text-hero: clamp(2.2rem, 4.6vw + 0.7rem, 4.75rem);
+  --fs-text-display: clamp(1.55rem, 2.5vw + 0.7rem, 2.75rem);
+  --fs-text-title: clamp(1.1rem, 1vw + 0.82rem, 1.5rem);
+  --fs-text-body: clamp(0.875rem, 0.2vw + 0.82rem, 1rem);
+  --fs-text-caption: 0.75rem;
 }
 
 .dark {
-  --fs-bg: #050a14;
-  --fs-bg-alt: #081020;
-  --fs-surface: #0b1324;
-  --fs-surface-2: #111c33;
-  --fs-surface-hover: #172542;
-  --fs-border: #1e2d4a;
-  --fs-border-strong: #2d4269;
-  --fs-text: #f1f5f9;
-  --fs-text-muted: #94a3b8;
-  --fs-text-subtle: #64748b;
-  --fs-accent: #22d3ee;
-  --fs-accent-2: #2dd4bf;
-  --fs-accent-soft: rgba(34, 211, 238, 0.12);
-  --fs-glass-bg: rgba(11, 19, 36, 0.78);
-  --fs-glass-border: rgba(34, 211, 238, 0.22);
-  --fs-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 28px -12px rgba(0, 0, 0, 0.55);
-  --fs-shadow-elevated: 0 20px 50px -16px rgba(0, 0, 0, 0.72);
-  --fs-grid-line: rgba(34, 211, 238, 0.06);
-  --fs-hero-glow-1: rgba(6, 182, 212, 0.16);
-  --fs-hero-glow-2: rgba(139, 92, 246, 0.16);
-  --fs-shield-top: rgba(6, 182, 212, 0.2);
-  --fs-shield-mid: rgba(11, 19, 36, 0.92);
-  --fs-shield-bot: rgba(139, 92, 246, 0.2);
+  /* Dark Theme Foundation (Obsidian Command Centre) */
+  --fs-bg: #0B0D12;
+  --fs-bg-alt: #12151D;
+  --fs-surface: #191E29;
+  --fs-surface-2: #141923;
+  --fs-surface-hover: #202736;
+
+  /* Typography Ink */
+  --fs-text: #F3F5FA;
+  --fs-text-muted: #9CA7B8;
+  --fs-text-subtle: #78849B;
+
+  /* Forensic Accent Palette */
+  --fs-blue: #55A6FF;
+  --fs-cyan: #39D8E8;
+  --fs-amber: #FFB454;
+  --fs-red: #FF5364;
+  --fs-green: #43D69B;
+
+  /* Legacy Accent Aliases (Preserved for existing modules) */
+  --fs-accent: var(--fs-cyan);
+  --fs-accent-2: var(--fs-blue);
+  --fs-accent-soft: rgba(57, 216, 232, 0.12);
+
+  /* Borders, Rings & Elevation */
+  --fs-border: #252C3B;
+  --fs-border-strong: #354057;
+  --fs-card-hover-border: rgba(85, 166, 255, 0.42);
+  --fs-focus-ring: 0 0 0 3px rgba(57, 216, 232, 0.28);
+  --fs-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.42), 0 14px 32px -16px rgba(0, 0, 0, 0.72);
+  --fs-shadow-elevated: 0 24px 56px -18px rgba(0, 0, 0, 0.85);
+
+  /* Controlled Glows */
+  --fs-glow-blue: 0 0 0 1px rgba(85, 166, 255, 0.25), 0 14px 36px -14px rgba(85, 166, 255, 0.24);
+  --fs-glow-cyan: 0 0 0 1px rgba(57, 216, 232, 0.25), 0 14px 36px -14px rgba(57, 216, 232, 0.24);
+  --fs-glow-amber: 0 0 0 1px rgba(255, 180, 84, 0.24), 0 14px 32px -14px rgba(255, 180, 84, 0.2);
+  --fs-glow-red: 0 0 0 1px rgba(255, 83, 100, 0.3), 0 14px 36px -14px rgba(255, 83, 100, 0.28);
+  --fs-glow-green: 0 0 0 1px rgba(67, 214, 155, 0.26), 0 14px 32px -14px rgba(67, 214, 155, 0.22);
+
+  /* Semantic Status Surfaces */
+  --fs-success-bg: rgba(67, 214, 155, 0.1);
+  --fs-success-border: rgba(67, 214, 155, 0.32);
+  --fs-success-text: #7BEAC0;
+  --fs-warning-bg: rgba(255, 180, 84, 0.1);
+  --fs-warning-border: rgba(255, 180, 84, 0.34);
+  --fs-warning-text: #FFD194;
+  --fs-error-bg: rgba(255, 83, 100, 0.11);
+  --fs-error-border: rgba(255, 83, 100, 0.38);
+  --fs-error-text: #FF94A0;
+  --fs-info-bg: rgba(85, 166, 255, 0.1);
+  --fs-info-border: rgba(85, 166, 255, 0.32);
+  --fs-info-text: #A3CEFF;
+
+  /* Glass, Grid & Cinematic Layering */
+  --fs-glass-bg: rgba(18, 21, 29, 0.8);
+  --fs-glass-border: rgba(85, 166, 255, 0.2);
+  --fs-grid-line: rgba(85, 166, 255, 0.055);
+  --fs-overlay-gradient: linear-gradient(180deg, rgba(11, 13, 18, 0.12) 0%, rgba(11, 13, 18, 0.9) 100%);
+  --fs-hero-vignette: radial-gradient(circle at 50% 45%, rgba(11, 13, 18, 0) 32%, rgba(7, 9, 13, 0.84) 100%);
+  --fs-hero-glow-1: rgba(85, 166, 255, 0.15);
+  --fs-hero-glow-2: rgba(57, 216, 232, 0.13);
+  --fs-shield-top: rgba(85, 166, 255, 0.18);
+  --fs-shield-mid: rgba(25, 30, 41, 0.94);
+  --fs-shield-bot: rgba(57, 216, 232, 0.16);
 }
 
 @layer base {
@@ -63,20 +153,39 @@
     font-family: 'Inter', system-ui, -apple-system, sans-serif;
     background-color: var(--fs-bg);
     color: var(--fs-text);
+    text-size-adjust: 100%;
+    overflow-x: clip;
   }
 
   body {
     background-color: var(--fs-bg);
     color: var(--fs-text);
+    font-size: var(--fs-text-body);
+    line-height: 1.6;
+    overflow-x: clip;
     transition: background-color 0.2s ease, color 0.2s ease;
   }
 
   h1, h2, h3, .font-display {
     font-family: 'Space Grotesk', 'Inter', system-ui, sans-serif;
   }
+
+  code, pre, kbd, .font-mono {
+    font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    box-shadow: var(--fs-focus-ring);
+  }
 }
 
-/* Reusable Semantic Surfaces */
+/* Reusable Semantic Surfaces & Fluid Typography Classes */
 @layer components {
   .fs-page {
     background-color: var(--fs-bg);
@@ -93,13 +202,15 @@
     border: 1px solid var(--fs-border);
     box-shadow: var(--fs-shadow-card);
     color: var(--fs-text);
+    min-width: 0;
   }
 
   .fs-card-hover {
-    @apply transition-all duration-200;
+    transition: border-color 0.2s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
   }
+
   .fs-card-hover:hover {
-    border-color: var(--fs-border-strong);
+    border-color: var(--fs-card-hover-border);
     transform: translateY(-1px);
   }
 
@@ -107,6 +218,7 @@
     background-color: var(--fs-surface-2);
     border: 1px solid var(--fs-border);
     color: var(--fs-text);
+    min-width: 0;
   }
 
   .fs-code-box {
@@ -119,7 +231,13 @@
     background-color: var(--fs-surface-2);
     border: 1px solid var(--fs-border);
     color: var(--fs-text);
-    @apply rounded-xl px-3 py-2 text-xs font-mono transition-colors focus:outline-none focus:border-cyan-500;
+    min-height: 38px;
+    @apply rounded-xl px-3 py-2 text-xs font-mono transition-colors focus:outline-none;
+  }
+
+  .fs-input:focus {
+    border-color: var(--fs-cyan);
+    box-shadow: var(--fs-focus-ring);
   }
 
   .fs-divider {
@@ -137,6 +255,7 @@
   .fs-glass {
     background: var(--fs-glass-bg);
     backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
     border: 1px solid var(--fs-glass-border);
     box-shadow: var(--fs-shadow-card);
   }
@@ -148,20 +267,88 @@
     background-size: 44px 44px;
   }
 
+  /* Calibrated Status Surfaces */
   .fs-alert-danger {
-    @apply rounded-2xl border bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/50 dark:border-rose-500/60 dark:text-rose-100;
+    border-radius: 1rem;
+    border: 1px solid var(--fs-error-border);
+    background-color: var(--fs-error-bg);
+    color: var(--fs-error-text);
   }
 
   .fs-alert-success {
-    @apply rounded-2xl border bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-500/45 dark:text-emerald-100;
+    border-radius: 1rem;
+    border: 1px solid var(--fs-success-border);
+    background-color: var(--fs-success-bg);
+    color: var(--fs-success-text);
   }
 
   .fs-alert-warning {
-    @apply rounded-2xl border bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-500/45 dark:text-amber-100;
+    border-radius: 1rem;
+    border: 1px solid var(--fs-warning-border);
+    background-color: var(--fs-warning-bg);
+    color: var(--fs-warning-text);
   }
 
   .fs-alert-info {
-    @apply rounded-2xl border bg-sky-50 border-sky-200 text-sky-900 dark:bg-cyan-950/35 dark:border-cyan-500/40 dark:text-cyan-100;
+    border-radius: 1rem;
+    border: 1px solid var(--fs-info-border);
+    background-color: var(--fs-info-bg);
+    color: var(--fs-info-text);
+  }
+
+  /* Fluid Responsive Typography Helpers */
+  .fs-type-hero {
+    font-family: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+    font-size: var(--fs-text-hero);
+    line-height: 1.04;
+    letter-spacing: -0.03em;
+    font-weight: 700;
+  }
+
+  .fs-type-display {
+    font-family: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+    font-size: var(--fs-text-display);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    font-weight: 700;
+  }
+
+  .fs-type-title {
+    font-family: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+    font-size: var(--fs-text-title);
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    font-weight: 600;
+  }
+
+  .fs-type-body {
+    font-family: 'Inter', system-ui, sans-serif;
+    font-size: var(--fs-text-body);
+    line-height: 1.6;
+  }
+
+  .fs-type-caption {
+    font-size: var(--fs-text-caption);
+    line-height: 1.4;
+  }
+
+  .fs-type-mono-meta {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.75rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Masked Reveal Overflow Clip Helper */
+  .fs-mask-clip {
+    overflow: hidden;
+    display: block;
+  }
+
+  .fs-touch-target {
+    min-height: 40px;
+    min-width: 40px;
   }
 }
 
@@ -174,14 +361,14 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
+  background: rgba(156, 167, 184, 0.32);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(6, 182, 212, 0.65);
+  background: rgba(57, 216, 232, 0.6);
 }
 
-/* Cinematic 3D Shield & Subtle Micro-Interactions */
+/* Cinematic 3D Perspective & Retained Keyframes */
 .fs-perspective {
   perspective: 1200px;
 }
@@ -237,12 +424,23 @@
 
 /* Respect Reduced Motion Accessibility Preference */
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .fs-card-hover,
+  .fs-card-hover:hover {
+    transform: none !important;
+    transition: none !important;
+  }
+
   .animate-fs-float,
   .animate-fs-orbit-cw,
   .animate-fs-orbit-ccw,
   .animate-fs-scanline,
   .animate-fs-pulse-ring,
   .animate-fs-drift,
+  .animate-fs-fade,
   .animate-pulse,
   .animate-ping {
     animation: none !important;

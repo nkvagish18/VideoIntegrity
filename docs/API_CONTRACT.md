@@ -845,3 +845,84 @@ All `4xx` and `5xx` REST error responses **MUST** use this uniform JSON structur
 | `409` | `INSUFFICIENT_FRAMES` | Tamper requested on empty chain, or `reorder_records` with `< 2` frames. |
 | `500` | `CAPTURE_INIT_FAILED` | Webcam or video file failed to open. |
 | `500` | `INTERNAL_ERROR` | Unexpected server error. |
+
+---
+
+## 8. FrameSeal 2.0 Phase 3 — Multi-Source Integrity & Standardized WebSocket Events
+
+### 8.1 Multi-Source REST Endpoints
+
+- `GET /api/sources` — Returns `{ total, connected_devices, streaming_devices, sources: [...] }` where every source entry reports:
+  `source_id`, `device_id`, `device_name`, `source_type`, `session_id`, `status`, `fps`, `total_frames`, `valid_frames`, `compromised_frames`, `latest_frame_id`, `latest_source_seq`, `latest_frame_hash`, `chain_head`, `latest_timestamp`, `verification_status`, `last_heartbeat`, `missing_seq_count`, `duplicate_count`, `delayed_count`.
+- `GET /api/sources/{source_id}/chain` — Returns isolated per-source ordered chain records (`source_seq = 1..N`, `source_previous_hash`, `source_chain_hash`).
+- `POST /api/sources/{source_id}/verify` — Runs isolated cryptographic verification (`SHA-256(frame_bytes)` + `FS1-LINK` links + sequence continuity + session ID) strictly over that source's independent chain.
+
+### 8.2 Consistent Phase 3 WebSocket Events (`/ws/live`)
+
+All server-to-client WebSocket messages share the envelope `{ "event": "<name>", "timestamp": "<UTC ISO>", "data": { ... } }`:
+
+| Event | Trigger | Key Payload Fields |
+| :--- | :--- | :--- |
+| `device_connected` | Mobile pair/reconnect/streaming or webcam stream start | `device_id`, `source_id`, `device_name`, `device_type`, `channel_id`, `session_id`, `status`, `fps`, `frame_count`, `last_heartbeat` |
+| `device_disconnected` | Manual disconnect, stream stop, or heartbeat expiry | `device_id`, `source_id`, `channel_id`, `status`, `reason`, `purged` |
+| `frame_captured` | Raw frame acquired prior to cryptographic sealing | `source_id`, `device_id`, `source_type`, `session_id`, `frame_number`, `source_seq`, `timestamp`, `byte_size`, `encoding` |
+| `frame_sealed` | Backend computed SHA-256 & linked frame into source chain | `source_id`, `device_id`, `source_type`, `session_id`, `frame_id`, `sequence_index`, `source_seq`, `client_seq`, `timestamp`, `byte_size`, `encoding`, `frame_hash`, `dhash`, `previous_hash`, `chain_hash`, `source_previous_hash`, `source_chain_hash`, `verification_state`, `ingestion_status`, `missing_sequences`, `checkpoint_created`, `checkpoint_id`, `fps`, `source_total_frames` |
+| `integrity_update` | Connect hydration, frame sealed, verify, tamper, cleanup | `integrity_status`, `total_records`, `valid_records`, `compromised_records`, `latest_frame_id`, `latest_chain_hash`, `tamper_active`, `active_tamper_count`, `checkpoints_count`, `incidents_count`, `heartbeat_ok`, `connected_devices`, `sources` |
+| `verification_result` | Global, source, device, or upload verification completion | `VerificationReport` (`verification_id`, `verified_at`, `status`, `is_valid`, `total_records`, `valid_records`, `compromised_records`, `first_compromised_frame_id`, `source_id?`, `violations`, `checkpoint_results`) |
+| `incident_created` | Sequence gap, delayed frame, fake client hash, tamper, or cut | `incident_id`, `timestamp`, `session_id`, `source_id`, `device_id`, `frame_id`, `incident_type`, `severity`, `expected_hash`, `actual_hash`, `verification_result`, `signature_status`, `description`, `details` |
+| `checkpoint_created` | Automatic Ed25519 checkpoint signed (every 15 frames) | `checkpoint_number`, `session_id`, `source_id`, `device_id`, `start_frame_id`, `end_frame_id`, `chain_head`, `algorithm`, `public_key_fingerprint`, `signature_hex`, `created_at` |
+| `stream_interrupted` | Unexpected webcam/mobile feed loss or timeout | `source_id`, `device_id`, `session_id`, `reason`, `last_frame_id`, `interrupted_at`, `incident_id` |
+| `processing_progress` | Asynchronous uploaded-video analysis stage transition | `job_id`, `upload_id`, `status`, `stage`, `stages`, `percent`, `extracted_frames`, `target_frames`, `message`, `result`, `error` |
+
+---
+
+## 9. FrameSeal 2.0 Phase 4 — Isolated Attack Simulation Lab
+
+All simulations execute strictly on isolated copies (`sim_chain_records`, `sim_frame_blobs`, `sim_signed_checkpoints`). Production tables (`chain_records`, `frame_blobs`, `signed_checkpoints`) are never modified.
+
+### 9.1 `POST /api/tamper/simulate` Request Extensions
+
+- `tamper_type`: Supports `pixel_manipulation` (`erase_object` / `modify_frame_bytes`), `delete_frames` (`delete_record`), `insert_fake_frame`, `swap_frames` (`reorder_records`), `replay_old_footage`, `chain_alteration` / `smart_chain_forgery`, `checkpoint_alteration`, and `cut_video_stream`.
+- `source_id?`, `session_id?`, `upload_id?`: Scope attack strictly to a specific camera source or uploaded video baseline session inside the isolated simulation sandbox.
+- `target_frame_id?`, `swap_with_frame_id?`, `fresh_snapshot?`, `details?`: Target frame/checkpoint selection (`details.field` supports `"chain_head"` or `"signature_hex"` for `checkpoint_alteration`).
+
+### 9.2 `POST /api/tamper/simulate` Response Extensions
+
+- `source_id?`, `session_id?`, `upload_id?`: Resolved simulation scope.
+- `incident_ids`: Incident IDs persisted only when real backend verification fails (`verification.is_valid === false`).
+- `forensic_diff`: Side-by-side comparison payload (`original_sha256`, `recomputed_sha256`, `original_previous_hash`, `original_chain_hash`, `simulated_previous_hash`, `simulated_chain_hash`, `hashes_match`, `chain_links_match`, `original_missing`, `simulated_missing`, `original_image_url`, `simulated_image_url`, `original_checkpoint`, `altered_checkpoint`, `failure_explanation`).
+- `verification`: Output from the production cryptographic verification engine (`INTACT` vs `COMPROMISED`).
+- `execution_timeline`: Honest 6-stage attack execution progression matching the actual backend verdict.
+---
+
+## 10. FrameSeal 2.0 Phase 5 — Synchronized Forensic Video Replay
+
+- **`GET /api/replay/sessions`**: Lists replayable sessions across the global vault, uploaded baseline videos (`video_stream_url`, `fps`, `duration_sec`, `frame_count`), and active/persisted live sources.
+- **`GET /api/replay/index`** (`source_id?`, `session_id?`, `upload_id?`, `limit=500..2000`, `offset=0`, `verify=true|false`):
+  - Returns paginated synchronized frame metadata (`frame_id`, `sequence_index`, `source_seq`, `timestamp`, `media_timestamp_ms`, `frame_hash`, `dhash`, `previous_hash`, `chain_hash`, `checkpoint_id`, `byte_size`, `is_compromised`, `thumbnail_url`, `original_image_url`) without inlining raw original frame bytes (`frame_blobs`).
+  - Returns aligned `first_failed_frame_id`, `compromised_frame_ids`, `violations_by_frame`, `verification`, signed `checkpoints`, and persisted `incidents` for multi-track timeline scrubbing and virtualized filmstrip rendering.
+- **Original Bytes vs. Display Thumbnails**: `GET /api/frames/{id}/thumbnail` serves downscaled JPEG thumbnails (`frame_thumbnails`, max 320px width) completely separated from `GET /api/frames/{id}/image?view=original` and immutable `frame_blobs`.
+
+---
+
+## 11. FrameSeal 2.0 Phase 9 — Server-Enforced RBAC, Observer Sessions & Operational Health
+
+See [SECURITY.md](SECURITY.md) for the full threat model and role boundary specification.
+
+### 11.1 Authorization Roles
+- **`HOST`**: Full operational control (`stream/start|stop`, `devices/pairing-session`, `devices/{id}/command|cleanup`, `DELETE /api/devices/{id}`, `verify`, `sources/{id}/verify`, `tamper/simulate|reset`, `videos/*` mutations, `frames/{id}/crop`, `auth/*` observer & session lifecycle).
+- **`OBSERVER`**: Strictly read-only session-scoped access (`GET /api/stream/status`, `/api/frames*`, `/api/chain`, `/api/sources*`, `/api/devices`, `/api/checkpoints*`, `/api/incidents`, `/api/reports/export`, `/api/replay/*`, `/api/videos*` read routes, `/api/system/health`, `/ws/live`, `/ws/signaling/{ch}?role=receiver`). All HTTP mutations reject with `403 OBSERVER_READ_ONLY`; WebRTC `role=sender` and `remote_command` relays reject with `4003` / `RECEIVER_CONTROL_FORBIDDEN`.
+- **`CAMERA_SOURCE`**: Scoped strictly to its paired `device_id`, `session_id`, and `channel_id` via hashed `reconnect_token` (`rec_*`) for frame ingestion, state updates, heartbeat, reconnect, and signaling `role=sender`.
+
+### 11.2 Auth, Observer Session & Operational Health Endpoints
+- `GET /api/auth/status` — Returns current server-resolved principal role, demo session metadata, and observer counts.
+- `POST /api/auth/host/bootstrap` — Loopback-only (`127.0.0.1`/`localhost`) minting of hashed `fshost_*` Host Bearer tokens (`403 HOST_LOOPBACK_ONLY` remotely or from Observers).
+- `POST /api/auth/host/lock` (`HOST`) — Toggle `strict_host_auth` (`401` even on loopback when missing Host Bearer token).
+- `POST /api/auth/session` (`HOST`) — Rotate/create a new active demo session ID and revoke prior observers.
+- `POST /api/auth/session/shutdown` (`HOST`) — Stop capture, disconnect all active mobile devices & signaling channels, and revoke all observer credentials/tickets.
+- `POST /api/auth/observer-session` (`HOST`) — Issue a single-use short-lived Observer invite code (`obsinv_*`, stored only as SHA-256 hash).
+- `POST /api/auth/observer/exchange` — Claim single-use `obsinv_*` invite for a scoped `fsobs_*` Bearer + `HttpOnly` session cookie.
+- `POST /api/auth/observer/logout` — Clear and revoke current Observer session.
+- `GET /api/auth/observers` (`HOST`) & `POST /api/auth/observers/{observer_id}/revoke` (`HOST`) — Audit observers and immediately revoke access + close WS/signaling sockets.
+- `POST /api/auth/ws-ticket` (`HOST | OBSERVER`) — Mint a single-use 45s WebSocket upgrade ticket (`wst_*`).
+- `GET /api/system/health` (`HOST | OBSERVER`) — Live backend, SQLite probe/size, WS client breakdown, WebRTC signaling channel/peer stats, latest frame/checkpoint, session state, and observer RBAC status.

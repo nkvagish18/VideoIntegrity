@@ -181,6 +181,10 @@ class VideoCaptureManager:
 
     def get_integrity_dict(self) -> dict[str, Any]:
         summary = self._db.get_summary()
+        sources = self._db.list_sources()
+        connected = sum(
+            1 for s in sources if s.get("status") not in ("disconnected", "expired", "idle")
+        )
         return {
             "integrity_status": summary["integrity_status"],
             "total_records": summary["total_records"],
@@ -193,6 +197,8 @@ class VideoCaptureManager:
             "checkpoints_count": summary["checkpoints_count"],
             "incidents_count": summary["incidents_count"],
             "heartbeat_ok": not bool(summary.get("stream_cut", False)),
+            "connected_devices": connected,
+            "sources": sources,
         }
 
     def start(
@@ -322,7 +328,24 @@ class VideoCaptureManager:
             self._thread.start()
 
         frames_captured = self._db.get_summary()["total_records"]
+        self._db.sync_source_state("dev_laptop_webcam", status="streaming", fps=float(fps), last_heartbeat=started_at)
+        self._ws.broadcast_threadsafe(
+            "device_connected",
+            {
+                "device_id": "dev_laptop_webcam",
+                "source_id": "src_laptop_webcam",
+                "device_name": "Laptop Primary Camera",
+                "device_type": parsed_source.value,
+                "channel_id": None,
+                "session_id": stream_id,
+                "status": "streaming",
+                "fps": float(fps),
+                "frame_count": frames_captured,
+                "last_heartbeat": started_at,
+            },
+        )
         self._ws.broadcast_threadsafe("stream_status", self.get_status_dict())
+        self._ws.broadcast_threadsafe("integrity_update", self.get_integrity_dict())
 
         return {
             "status": StreamState.RUNNING.value,
@@ -361,7 +384,20 @@ class VideoCaptureManager:
             stream_id = self._stream_id or "str_unknown"
 
         frames_captured = self._db.get_summary()["total_records"]
+        self._db.sync_source_state("dev_laptop_webcam", status="connected", fps=0.0, last_heartbeat=stopped_at)
+        self._ws.broadcast_threadsafe(
+            "device_disconnected",
+            {
+                "device_id": "dev_laptop_webcam",
+                "source_id": "src_laptop_webcam",
+                "channel_id": None,
+                "status": "connected",
+                "reason": "stream_stopped",
+                "purged": False,
+            },
+        )
         self._ws.broadcast_threadsafe("stream_status", self.get_status_dict())
+        self._ws.broadcast_threadsafe("integrity_update", self.get_integrity_dict())
 
         return {
             "status": StreamState.IDLE.value,
@@ -385,11 +421,13 @@ class VideoCaptureManager:
         consecutive_failures = 0
         max_consecutive_failures = 5
         pending_frame = initial_frame
+        capture_start_mono = time.monotonic()
 
         try:
             while not self._stop_event.is_set():
                 loop_start = time.monotonic()
                 timestamp = utc_now_iso()
+                media_ts_ms = round(max(0.0, (loop_start - capture_start_mono) * 1000.0), 2)
 
                 frame: Optional[np.ndarray] = None
                 if pending_frame is not None:
@@ -430,6 +468,21 @@ class VideoCaptureManager:
                 frame_bytes = encoded_buf.tobytes()
                 thumb_bytes = make_thumbnail_bytes(frame)
 
+                self._ws.broadcast_threadsafe(
+                    "frame_captured",
+                    {
+                        "source_id": "src_laptop_webcam",
+                        "device_id": "dev_laptop_webcam",
+                        "source_type": source.value,
+                        "session_id": stream_id,
+                        "frame_number": None,
+                        "source_seq": None,
+                        "timestamp": timestamp,
+                        "byte_size": len(frame_bytes),
+                        "encoding": DEFAULT_ENCODING,
+                    },
+                )
+
                 try:
                     record, checkpoint = self._db.append_frame_with_checkpoint(
                         frame_bytes=frame_bytes,
@@ -438,6 +491,10 @@ class VideoCaptureManager:
                         source_type=source.value,
                         encoding=DEFAULT_ENCODING,
                         thumb_bytes=thumb_bytes,
+                        device_id="dev_laptop_webcam",
+                        source_id="src_laptop_webcam",
+                        fps=fps,
+                        media_timestamp_ms=media_ts_ms,
                     )
                 except Exception as exc:
                     logger.exception("Database error persisting frame: %s", exc)
@@ -448,11 +505,31 @@ class VideoCaptureManager:
                     self._last_heartbeat_at = timestamp
                     self._last_heartbeat_mono = time.monotonic()
 
+                b64_img = base64.b64encode(frame_bytes).decode("ascii")
                 frame_payload = dict(record)
-                frame_payload["image_base64"] = base64.b64encode(frame_bytes).decode("ascii")
+                frame_payload["image_base64"] = b64_img
                 self._ws.broadcast_threadsafe("frame_update", frame_payload)
+                self._ws.broadcast_threadsafe(
+                    "frame_sealed",
+                    {
+                        **record,
+                        "source_device": "dev_laptop_webcam",
+                        "verification_state": "verified",
+                        "checkpoint_created": checkpoint is not None,
+                        "checkpoint_id": record.get("checkpoint_id"),
+                        "missing_sequences": [],
+                        "fps": float(fps),
+                        "image_base64": b64_img,
+                    },
+                )
                 if checkpoint is not None:
-                    self._ws.broadcast_threadsafe("checkpoint_signed", checkpoint)
+                    cp_payload = {
+                        **checkpoint,
+                        "source_id": "src_laptop_webcam",
+                        "device_id": "dev_laptop_webcam",
+                    }
+                    self._ws.broadcast_threadsafe("checkpoint_created", cp_payload)
+                    self._ws.broadcast_threadsafe("checkpoint_signed", cp_payload)
                 self._ws.broadcast_threadsafe("integrity_update", self.get_integrity_dict())
 
                 elapsed = time.monotonic() - loop_start
@@ -493,6 +570,23 @@ class VideoCaptureManager:
             signature_status="STREAM_CUT",
             description=f"Stream Interrupted: {message}",
             details={"reason": message, "stopped_at": stopped_at},
+        )
+        self._db.sync_source_state("dev_laptop_webcam", status="error", fps=0.0, last_heartbeat=stopped_at)
+        self._ws.broadcast_threadsafe(
+            "incident_created",
+            {**inc, "source_id": "src_laptop_webcam", "device_id": "dev_laptop_webcam"},
+        )
+        self._ws.broadcast_threadsafe(
+            "stream_interrupted",
+            {
+                "source_id": "src_laptop_webcam",
+                "device_id": "dev_laptop_webcam",
+                "session_id": session_id,
+                "reason": message,
+                "last_frame_id": latest_fid,
+                "interrupted_at": stopped_at,
+                "incident_id": inc["incident_id"],
+            },
         )
         self._ws.broadcast_threadsafe(
             "tamper_alert",

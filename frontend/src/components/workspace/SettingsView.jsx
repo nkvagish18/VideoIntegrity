@@ -5,9 +5,9 @@ import { socketService } from '../../services/socket';
 import { useTheme } from '../../context/ThemeContext';
 import { ThemeToggle } from '../ThemeToggle';
 
-export function SettingsView({ onClearAll, isLoading, onNotify }) {
+export function SettingsView({ onClearAll, isLoading, onNotify, readOnly = false }) {
   const { theme, resolvedTheme } = useTheme();
-  const [restUrl, setRestUrl] = useState(apiConfig.getBaseUrl());
+  const [restUrl, setRestUrl] = useState(apiConfig.getBaseUrl() || window.location.origin);
   const [wsUrl, setWsUrl] = useState(socketService.getWsUrl());
   const [probe, setProbe] = useState(null);
   const [probing, setProbing] = useState(false);
@@ -144,12 +144,13 @@ export function SettingsView({ onClearAll, isLoading, onNotify }) {
           </p>
         </div>
         <button
-          onClick={() => onClearAll()}
-          disabled={isLoading}
-          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-2 disabled:opacity-50 transition-colors"
+          onClick={() => !readOnly && onClearAll?.()}
+          disabled={isLoading || readOnly || !onClearAll}
+          title={readOnly ? 'Read-Only Observer Mode cannot erase vault' : undefined}
+          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-2 disabled:opacity-45 transition-colors"
         >
           <Trash2 className="w-4 h-4" />
-          <span>Clear All Session Data</span>
+          <span>{readOnly ? 'Read-Only Observer' : 'Clear All Session Data'}</span>
         </button>
       </div>
     </div>

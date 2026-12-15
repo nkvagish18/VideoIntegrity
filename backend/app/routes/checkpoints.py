@@ -5,24 +5,31 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from app.config import CHECKPOINT_INTERVAL
 from app.models.schemas import AlertSeverity
+from app.security.auth import AuthPrincipal, require_host, require_observer_or_host
 from app.security.verification import verify_checkpoints
 
 router = APIRouter(prefix="/api/checkpoints", tags=["checkpoints"])
 
 
 @router.get("/public-key")
-async def get_public_key(request: Request) -> dict[str, Any]:
+async def get_public_key(
+    request: Request,
+    _principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> dict[str, Any]:
     """Return producer's Ed25519 public key identity ONLY (private key is NEVER exposed)."""
     ctx = request.app.state.ctx
     return ctx.signer.get_public_identity()
 
 
 @router.get("")
-async def list_checkpoints(request: Request) -> dict[str, Any]:
+async def list_checkpoints(
+    request: Request,
+    _principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> dict[str, Any]:
     """List signed checkpoints along with live verifier signature & chain-head validation."""
     ctx = request.app.state.ctx
     checkpoints = ctx.db.get_checkpoints()
@@ -46,7 +53,10 @@ async def list_checkpoints(request: Request) -> dict[str, Any]:
 
 
 @router.post("/verify")
-async def verify_checkpoints_endpoint(request: Request) -> dict[str, Any]:
+async def verify_checkpoints_endpoint(
+    request: Request,
+    _principal: AuthPrincipal = Depends(require_host),
+) -> dict[str, Any]:
     """Explicitly run Ed25519 public-key verification across all stored checkpoints."""
     ctx = request.app.state.ctx
     checkpoints = ctx.db.get_checkpoints()
@@ -63,7 +73,7 @@ async def verify_checkpoints_endpoint(request: Request) -> dict[str, Any]:
         now_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         session_id = ctx.db.get_active_session_id()
         for idx, v in enumerate(violations[:10]):
-            ctx.db.record_incident(
+            inc = ctx.db.record_incident(
                 incident_id=f"inc_{now_tag}_cp_{ctx.next_alert_seq():03d}_{idx}",
                 session_id=session_id,
                 frame_id=v.get("frame_id"),
@@ -76,6 +86,7 @@ async def verify_checkpoints_endpoint(request: Request) -> dict[str, Any]:
                 description=str(v.get("message", "Ed25519 checkpoint verification failed.")),
                 details={"source": "checkpoint_verification"},
             )
+            await ctx.ws.broadcast("incident_created", inc)
         await ctx.ws.broadcast(
             "tamper_alert",
             {

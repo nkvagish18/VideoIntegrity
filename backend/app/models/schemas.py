@@ -37,6 +37,10 @@ class TamperType(str, Enum):
     REPLAY_OLD_FOOTAGE = "replay_old_footage"
     SMART_CHAIN_FORGERY = "smart_chain_forgery"
     CUT_VIDEO_STREAM = "cut_video_stream"
+    # Additional scenario aliases for FrameSeal 2.0
+    PIXEL_MANIPULATION = "pixel_manipulation"
+    CHAIN_ALTERATION = "chain_alteration"
+    CHECKPOINT_ALTERATION = "checkpoint_alteration"
     # Legacy v1.0.0 API_CONTRACT aliases (preserved for full backward compatibility)
     MODIFY_FRAME_BYTES = "modify_frame_bytes"
     MODIFY_METADATA = "modify_metadata"
@@ -118,15 +122,23 @@ class ChainRecord(BaseModel):
     seq: Optional[int] = None
     session_id: str = "default"
     source_type: str = "webcam"
+    device_id: Optional[str] = None
+    source_id: Optional[str] = None
+    source_seq: Optional[int] = None
+    client_seq: Optional[int] = None
     timestamp: str
     frame_hash: str
     dhash: Optional[str] = None
     previous_hash: str
     chain_hash: str
+    source_previous_hash: Optional[str] = None
+    source_chain_hash: Optional[str] = None
+    ingestion_status: str = "ok"
     chain_protocol: str = "FS1-LINK"
     checkpoint_id: Optional[int] = None
     byte_size: int = Field(..., ge=0)
     encoding: str = "image/jpeg"
+    media_timestamp_ms: Optional[float] = None
 
 
 class FrameItem(ChainRecord):
@@ -253,13 +265,28 @@ class ChainListResponse(BaseModel):
 class VerifyRequest(BaseModel):
     start_frame_id: Optional[int] = Field(default=None, ge=1)
     end_frame_id: Optional[int] = Field(default=None, ge=1)
+    device_id: Optional[str] = None
+    source_id: Optional[str] = None
 
 
 class TamperSimulateRequest(BaseModel):
     tamper_type: str
     target_frame_id: Optional[int] = Field(default=None, ge=1)
     swap_with_frame_id: Optional[int] = Field(default=None, ge=1)
+    source_id: Optional[str] = None
+    session_id: Optional[str] = None
+    upload_id: Optional[str] = None
+    fresh_snapshot: bool = False
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class AttackTimelineStep(BaseModel):
+    step_id: str
+    title: str
+    description: str
+    status: Literal["completed", "active", "warning", "error"]
+    timestamp: str
+    details: Optional[dict[str, Any]] = None
 
 
 class TamperSimulateResponse(BaseModel):
@@ -270,7 +297,13 @@ class TamperSimulateResponse(BaseModel):
     applied_at: str
     snapshot_available: bool
     message: str
+    source_id: Optional[str] = None
+    session_id: Optional[str] = None
+    upload_id: Optional[str] = None
+    incident_ids: list[str] = Field(default_factory=list)
+    forensic_diff: Optional[dict[str, Any]] = None
     verification: VerificationReport
+    execution_timeline: list[AttackTimelineStep] = Field(default_factory=list)
 
 
 class TamperResetRequest(BaseModel):
@@ -308,7 +341,7 @@ class AnalyzeVideoRequest(BaseModel):
     extract_fps: float = Field(default=2.0, ge=0.25, le=15.0)
     max_frames: int = Field(default=40, ge=1, le=300)
     jpeg_quality: int = Field(default=85, ge=30, le=95)
-    reset_existing: bool = True
+    reset_existing: bool = False
 
 
 class AssessmentRequest(BaseModel):
@@ -320,3 +353,222 @@ class WSEnvelope(BaseModel):
     event: str
     timestamp: str
     data: dict[str, Any]
+
+
+# ============================================================================
+# FrameSeal 2.0 Multi-Device & Mobile Pairing Schemas
+# ============================================================================
+
+class DeviceStatus(str, Enum):
+    CONNECTED = "connected"
+    STREAMING = "streaming"
+    IDLE = "idle"
+    PAUSED = "paused"
+    RECONNECTING = "reconnecting"
+    PERMISSION_DENIED = "permission_denied"
+    CAMERA_ERROR = "camera_error"
+    EXPIRED = "expired"
+    DISCONNECTED = "disconnected"
+
+
+class DeviceType(str, Enum):
+    LAPTOP_WEBCAM = "laptop_webcam"
+    MOBILE_CAMERA = "mobile_camera"
+    UPLOAD_FEED = "upload_feed"
+    REMOTE_STREAM = "remote_stream"
+
+
+class DeviceItem(BaseModel):
+    device_id: str
+    source_id: Optional[str] = None
+    channel_id: Optional[str] = None
+    device_name: str
+    device_type: str
+    status: str
+    session_id: Optional[str] = None
+    fps: float = 0.0
+    frame_count: int = 0
+    last_heartbeat: str
+    created_at: str
+    session_expires_at: Optional[str] = None
+    last_error: Optional[str] = None
+    camera_facing: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DevicesListResponse(BaseModel):
+    total: int
+    devices: list[DeviceItem]
+
+
+class PairingSessionCreateRequest(BaseModel):
+    device_name: Optional[str] = "Mobile Camera"
+    ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    origin_override: Optional[str] = None
+
+
+class PairingSessionResponse(BaseModel):
+    token: str
+    channel_id: str
+    device_id: str
+    source_id: Optional[str] = None
+    device_name: str
+    pairing_url: str
+    expires_at: str
+    expires_in_sec: int
+    status: str
+    https_enabled: bool = True
+
+
+class PairingCompleteRequest(BaseModel):
+    device_name: Optional[str] = None
+    client_info: dict[str, Any] = Field(default_factory=dict)
+    camera_facing: Optional[str] = None
+
+
+class PairingCompleteResponse(BaseModel):
+    token: str
+    device_id: str
+    source_id: str
+    device_name: str
+    channel_id: str
+    status: str
+    session_id: str
+    reconnect_token: str
+    session_expires_at: str
+    signaling_ws_url: str
+
+
+class DeviceReconnectRequest(BaseModel):
+    reconnect_token: str
+    device_name: Optional[str] = None
+    client_info: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeviceReconnectResponse(BaseModel):
+    device_id: str
+    source_id: str
+    device_name: str
+    channel_id: str
+    session_id: str
+    status: str
+    session_expires_at: str
+    signaling_ws_url: str
+
+
+class DeviceStateUpdateRequest(BaseModel):
+    status: str
+    reconnect_token: Optional[str] = None
+    session_id: Optional[str] = None
+    last_error: Optional[str] = None
+    camera_facing: Optional[str] = None
+    webrtc_state: Optional[str] = None
+    available_cameras: Optional[list[dict[str, Any]]] = None
+
+
+class DeviceCommandRequest(BaseModel):
+    command: Literal["start", "stop", "switch_camera"]
+    camera_facing: Optional[str] = None
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    fps: Optional[float] = 0.0
+    frame_count: Optional[int] = None
+    battery_level: Optional[float] = None
+    latency_ms: Optional[float] = None
+    reconnect_token: Optional[str] = None
+
+
+class DeviceIngestFrameRequest(BaseModel):
+    image_base64: str
+    timestamp: Optional[str] = None
+    session_id: Optional[str] = None
+    device_id: Optional[str] = None
+    reconnect_token: Optional[str] = None
+    client_seq: Optional[int] = None
+    client_frame_hash: Optional[str] = None
+    fps: Optional[float] = None
+
+
+class DeviceIngestFrameResponse(BaseModel):
+    frame_id: int
+    sequence_index: int
+    source_device: str
+    source_id: Optional[str] = None
+    session_id: Optional[str] = None
+    source_seq: Optional[int] = None
+    client_seq: Optional[int] = None
+    timestamp: str
+    frame_hash: str
+    previous_hash: str
+    chain_hash: str
+    source_previous_hash: Optional[str] = None
+    source_chain_hash: Optional[str] = None
+    hash_authority: str = "backend_sha256"
+    verification_state: str
+    ingestion_status: str = "ok"
+    duplicate: bool = False
+    delayed: bool = False
+    missing_sequences: list[int] = Field(default_factory=list)
+    checkpoint_created: bool = False
+    checkpoint_id: Optional[int] = None
+
+
+class SourceChainSummary(BaseModel):
+    source_id: str
+    device_id: str
+    device_name: str
+    source_type: str
+    session_id: str
+    status: str
+    fps: float = 0.0
+    total_frames: int = 0
+    valid_frames: int = 0
+    compromised_frames: int = 0
+    latest_frame_id: Optional[int] = None
+    latest_source_seq: int = 0
+    latest_frame_hash: Optional[str] = None
+    chain_head: str
+    latest_timestamp: Optional[str] = None
+    verification_status: str = "EMPTY"
+    last_heartbeat: str
+    missing_seq_count: int = 0
+    duplicate_count: int = 0
+    delayed_count: int = 0
+
+
+class SourcesListResponse(BaseModel):
+    total: int
+    connected_devices: int
+    streaming_devices: int
+    sources: list[SourceChainSummary]
+
+
+# ============================================================================
+# FrameSeal 2.0 Phase 9 RBAC, Session Control & Health Schemas
+# ============================================================================
+
+class ObserverSessionCreateRequest(BaseModel):
+    label: Optional[str] = "Laptop 2 Observer"
+    invite_ttl_seconds: int = Field(default=600, ge=30, le=3600)
+    session_ttl_seconds: int = Field(default=14400, ge=60, le=86400)
+    origin_override: Optional[str] = None
+
+
+class ObserverExchangeRequest(BaseModel):
+    invite_code: str
+    client_info: dict[str, Any] = Field(default_factory=dict)
+
+
+class DemoSessionCreateRequest(BaseModel):
+    label: Optional[str] = "Four-Device Live Demonstration"
+
+
+class HostLockRequest(BaseModel):
+    locked: bool = True
+
+
+class WsTicketRequest(BaseModel):
+    channel_id: Optional[str] = None
+    role: Optional[str] = None
+
